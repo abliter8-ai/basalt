@@ -7,6 +7,7 @@
 #include "peer_flags.cuh"
 
 #include <cuda_runtime.h>
+#include <cuda_fp16.h>
 
 #include <algorithm>
 #include <stdexcept>
@@ -114,7 +115,46 @@ __global__ void __launch_bounds__(kRingThreads) moe_merge_kernel(const int32_t* 
     }
 }
 
+__global__ void half_kernel(const float* x, const int32_t* tok, __half* out, int width, float cap) {
+    const int r = blockIdx.x;
+    const int src = tok ? tok[r] : r;
+    for (int i = threadIdx.x; i < width; i += blockDim.x) {
+        float v = x[src * width + i];
+        if (!tok) {
+            v = fmaxf(0.f, cap * tanhf(v / cap));
+            v *= v;
+        }
+        out[r * width + i] = __float2half(v);
+    }
+}
+
+__global__ void scatter_kernel(const float* x, const int32_t* dst, float* out, int width) {
+    const int r = blockIdx.x;
+    for (int i = threadIdx.x; i < width; i += blockDim.x)
+        out[dst[r] * width + i] = x[r * width + i];
+}
+
+__global__ void local_ids_kernel(const int32_t* ids, const unsigned long long* tab, int32_t* local, int count) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) local[i] = ids[i] >= 0 && tab[ids[i]] ? ids[i] : -1;
+}
+
 }  // namespace
+
+void expert_half(const float* x, const int32_t* tok, uint16_t* out, int rows, int width, float cap, void* stream) {
+    half_kernel<<<rows, 256, 0, (cudaStream_t) stream>>>(x, tok, (__half*) out, width, cap);
+    check("expert half");
+}
+
+void expert_scatter(const float* x, const int32_t* dst, float* out, int rows, int width, void* stream) {
+    scatter_kernel<<<rows, 256, 0, (cudaStream_t) stream>>>(x, dst, out, width);
+    check("expert scatter");
+}
+
+void local_expert_ids(const int32_t* ids, const unsigned long long* tab, int32_t* local, int count, void* st) {
+    local_ids_kernel<<<(count + 255) / 256, 256, 0, (cudaStream_t) st>>>(ids, tab, local, count);
+    check("local expert ids");
+}
 
 void moe_ring(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* x, int width, int layer,
               float* x_m, int32_t* ids_m, MoeBell* bell, uint32_t* seq, void* stream, bool peer_only, const uint8_t* peer_has) {
