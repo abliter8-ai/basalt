@@ -197,22 +197,27 @@ __device__ __forceinline__ void exl3_rows_stage(const RowsArgs& a, unsigned bx, 
     float* om = a.out + (size_t) m * a.cap * a.n_out;
     const int ng = a.grp_idx ? a.bucket_n : *a.n_groups;
     pdl_launch_dependents();
+    pdl_wait();
     if ((int) by < ng && (N == 0 || (band & 1) == 0)) {   // PAIR1 pair-row (2*W) covers bands 2k and 2k+1 together
         const int g0 = a.grp_idx ? a.grp_idx[by] : (int) by;
-        const size_t moff = a.grp_mat_off ? (size_t) a.grp_mat_off[g0] : a.mat_off;
-        const char* t0 = (const char*) (a.grp_ptr[g0] + moff + m * a.mat_stride) +
-                         band_words<K2, N>(band, kt_n) * sizeof(uint32_t);
-        for (int o = 128 * threadIdx.x; o < kt_n * tile_stride<K2, N>() * 4; o += 128 * blockDim.x)
-            asm volatile("prefetch.global.L2 [%0];" :: "l"(t0 + o));
+        const bool g0_live = a.grp_start[g0] < a.grp_start[g0 + 1];
+        if (!g0_live && (int) by + (int) gridDim.y >= ng) return;
+        if (g0_live) {
+            const size_t moff = a.grp_mat_off ? (size_t) a.grp_mat_off[g0] : a.mat_off;
+            const char* t0 = (const char*) (a.grp_ptr[g0] + moff + m * a.mat_stride) +
+                             band_words<K2, N>(band, kt_n) * sizeof(uint32_t);
+            for (int o = 128 * threadIdx.x; o < kt_n * tile_stride<K2, N>() * 4; o += 128 * blockDim.x)
+                asm volatile("prefetch.global.L2 [%0];" :: "l"(t0 + o));
+        }
     }
-    pdl_wait();
     for (int bi = by; bi < ng; bi += gridDim.y) {
         const int g = a.grp_idx ? a.grp_idx[bi] : bi;
+        const int e0 = a.grp_start[g], e1 = a.grp_start[g + 1];
+        if (e0 >= e1) continue;
         const size_t moff = a.grp_mat_off ? (size_t) a.grp_mat_off[g] : a.mat_off;
         const uint32_t* tiles = (const uint32_t*) (a.grp_ptr[g] + moff + m * a.mat_stride) +
                                 band_words<K2, N>(band, kt_n);
-        const int e1 = a.grp_start[g + 1];
-        for (int e = a.grp_start[g]; e < e1; e += 8)
+        for (int e = e0; e < e1; e += 8)
             band_entries<K2, N, NWARP>(tiles, xm, (size_t) e, min(8, e1 - e), a.n_in, om + (size_t) e * a.n_out, a.n_out,
                                        band, part);
     }
