@@ -323,6 +323,14 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         if (!device || cudaMemcpy(device, table.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess)
             return fail("cannot upload EXL3 expert rates");
         rates.table = device;
+        std::vector<basalt::kernels::Exl3GatelessDesc> descs((size_t) n);
+        for (int i = 0; i < n; ++i)
+            descs[(size_t) i] = basalt::kernels::exl3_gateless_desc(e.gu_type_of(i), e.d_type_of(i), g.n_latent, g.n_ff_exp);
+        const size_t dbytes = descs.size() * sizeof(basalt::kernels::Exl3GatelessDesc);
+        auto* ddev = (basalt::kernels::Exl3GatelessDesc*) device_buf(dbytes);
+        if (!ddev || cudaMemcpy(ddev, descs.data(), dbytes, cudaMemcpyHostToDevice) != cudaSuccess)
+            return fail("cannot upload EXL3 expert descriptors");
+        rates.descs = ddev;
     }
     fd_ = platform::open_fd_utf8(path);
     if (fd_ < 0) return fail("cannot open " + path);

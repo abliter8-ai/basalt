@@ -283,6 +283,84 @@ void exl3_expert_grouped_gateless_v8(int64_t n_in, int64_t n_out, const unsigned
     check("exl3_expert_grouped_gateless_v8");
 }
 
+Exl3GatelessDesc exl3_gateless_desc(int gu_type, int d_type, int64_t n_in, int64_t n_out) {
+    if (!exl3_expert_gateless_supported(gu_type, d_type, n_in, n_out)) {
+        basalt::log::error("basalt", "exl3_gateless_desc: unsupported types %d / %d at %lld x %lld",
+                           gu_type, d_type, (long long) n_in, (long long) n_out);
+        std::exit(1);
+    }
+    const NativeExpertLayout L = exl3_expert_gateless_layout(gu_type, d_type, n_in, n_out);
+    Exl3GatelessDesc d{};
+    d.vec_off = (uint32_t) (L.bytes - cpu::exl3_gateless_vec_bytes(n_in, n_out));
+    d.down_off = (uint32_t) L.down_off;
+    d.up_k2 = (uint16_t) cpu::exl3_k2(gu_type);
+    d.down_k2 = (uint16_t) cpu::exl3_k2(d_type);
+    return d;
+}
+
+void exl3_expert_grouped_gateless_v8_dev(int64_t n_in, int64_t n_out, const Exl3GatelessDesc* expert_descs,
+                                         const int32_t* ent_expert_ids, const unsigned long long* grp_ptr,
+                                         const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
+                                         const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries,
+                                         const float* x, void* scratch, float* out, void* stream,
+                                         int64_t grid_groups, float relu2_cap) {
+    if (cap_groups <= 0 || cap_entries <= 0) return;
+    if (n_in <= 0 || n_out <= 0 || n_in % kHad != 0 || n_out % kHad != 0 || cap_entries > 65535 ||
+        cap_groups > 65535 || !expert_descs || !ent_expert_ids) {
+        basalt::log::error("basalt", "exl3_expert_grouped_gateless_v8_dev: bad geometry %lld x %lld, groups %lld, entries %lld",
+                           (long long) n_in, (long long) n_out, (long long) cap_groups, (long long) cap_entries);
+        std::exit(1);
+    }
+    cudaStream_t s = (cudaStream_t) stream;
+    const size_t c = (size_t) cap_entries;
+    uint8_t* p = (uint8_t*) scratch;
+    auto split = [&](size_t rows, int n) {
+        ActRef r;
+        r.hi = (__half*) p; p += al256(rows * (size_t) n * sizeof(__half));
+        r.lo = (__half*) p; p += al256(rows * (size_t) n * sizeof(__half));
+        r.inv = (float*) p; p += al256(rows * (size_t) (n / kHad) * sizeof(float));
+        return r;
+    };
+    const ActRef xa = split(c, (int) n_in);
+    float* up = (float*) p; p += al256(c * (size_t) n_out * sizeof(float));
+    const ActRef ha = split(c, (int) n_out);
+    float* down = (float*) p;
+    const unsigned ce = (unsigned) cap_entries;
+    const unsigned gg = (unsigned) ((grid_groups > 0 && grid_groups < cap_groups) ? grid_groups : cap_groups);
+    // Plain launch: wait for moe_plan writes to finish before reading group tables.
+    exl3_in_gateless_v8_dev_kernel<<<dim3((unsigned) (n_in / kHad), ce), kHad, 0, s>>>(
+        grp_ptr, grp_start, n_groups, ent_tok, ent_dst, ent_expert_ids, expert_descs, x, xa,
+        (int) n_in, (int) n_out, (long long) cap_entries);
+    PdlScope pdl(true);
+    {
+        const Mul1V8DevArgs u{grp_ptr, grp_start, n_groups, ent_dst, ent_expert_ids, expert_descs, xa, up,
+                              (int) n_in, (int) n_out, 0};
+        const dim3 grid((unsigned) (n_out / 16), gg);
+        const int nb = (int) (n_in / kHad);
+        if (nb % 4 == 0) launch_pdl(exl3_mul1_rows_v8_dev_kernel<4>, grid, dim3(32 * 4), 0, s, u);
+        else if (nb % 6 == 0) launch_pdl(exl3_mul1_rows_v8_dev_kernel<6>, grid, dim3(32 * 6), 0, s, u);
+        else if (nb % 5 == 0) launch_pdl(exl3_mul1_rows_v8_dev_kernel<5>, grid, dim3(32 * 5), 0, s, u);
+        else launch_pdl(exl3_mul1_rows_v8_dev_kernel<8>, grid, dim3(32 * 8), 0, s, u);
+    }
+    launch_pdl(exl3_mid_gateless_v8_dev_kernel, dim3((unsigned) (n_out / kHad), ce), dim3(kHad), 0, s,
+               grp_ptr, grp_start, n_groups, ent_dst, ent_expert_ids, expert_descs, (const float*) up, ha,
+               (int) n_in, (int) n_out, (long long) cap_entries, relu2_cap);
+    {
+        const Mul1V8DevArgs d{grp_ptr, grp_start, n_groups, ent_dst, ent_expert_ids, expert_descs, ha, down,
+                              (int) n_out, (int) n_in, 1};
+        const dim3 grid((unsigned) (n_in / 16), gg);
+        const int nb = (int) (n_out / kHad);
+        if (nb % 4 == 0) launch_pdl(exl3_mul1_rows_v8_dev_kernel<4>, grid, dim3(32 * 4), 0, s, d);
+        else if (nb % 6 == 0) launch_pdl(exl3_mul1_rows_v8_dev_kernel<6>, grid, dim3(32 * 6), 0, s, d);
+        else if (nb % 5 == 0) launch_pdl(exl3_mul1_rows_v8_dev_kernel<5>, grid, dim3(32 * 5), 0, s, d);
+        else launch_pdl(exl3_mul1_rows_v8_dev_kernel<8>, grid, dim3(32 * 8), 0, s, d);
+    }
+    launch_pdl(exl3_out_gateless_v8_dev_kernel, dim3((unsigned) (n_in / kHad), ce), dim3(kHad), 0, s,
+               grp_ptr, grp_start, n_groups, ent_dst, ent_expert_ids, expert_descs, (const float*) down, out,
+               (int) n_in, (int) n_out);
+    check("exl3_expert_grouped_gateless_v8_dev");
+}
+
 Exl3ExpertDesc exl3_expert_desc_pair1(int gu_type, int d_type, int64_t n_embd, int64_t n_ff) {
     if (!cpu::stq_pair_supported(gu_type) || !cpu::stq_pair_supported(d_type) ||
         !exl3_expert_supported(gu_type, d_type, n_embd, n_ff)) {

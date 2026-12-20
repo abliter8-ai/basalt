@@ -299,17 +299,12 @@ void Session::decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t*
     const int LT = g_.n_latent, k = g_.n_used;
     TierExperts& ex = *m_.experts();
     const auto& rates = m_.rates(mw.layer);
-    if (rates.table) {
-        const int n = g_.n_expert, count = rows * k;
-        const auto* tab = ex.tab(mw.layer);
-        auto* local = reinterpret_cast<int32_t*>(w.ex_ptr);
-        local_expert_ids(ids, tab, local, count, stream_);
-        bk::moe_sort(local, rows, k, n, w.ex_sort, w.ex_start, w.ex_tok, w.ex_dst, local + count, stream_);
-        const auto* idx = rates.table + 1;
-        const auto* offsets = reinterpret_cast<const uint32_t*>(idx + 2 * n);
-        bk::exl3_expert_grouped_gateless_v8(LT, g_.n_ff_exp, tab, w.ex_start, rates.table, w.ex_dst, w.ex_tok,
-            offsets, offsets + n, idx, rates.up.data(), (int) rates.up.size(), idx + n, rates.down.data(),
-            (int) rates.down.size(), count, w.lat, w.ex_scr, w.ex_rows, stream_, g_.clamp);
+    if (rates.descs) {
+        const int pairs = rows * k;
+        bk::moe_plan(ids, rows, k, g_.n_expert, ex.tab(mw.layer), w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, stream_);
+        bk::exl3_expert_grouped_gateless_v8_dev(
+            LT, g_.n_ff_exp, rates.descs, ids, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok,
+            std::min(pairs, g_.n_expert), pairs, w.lat, w.ex_scr, w.ex_rows, stream_, 0, g_.clamp);
         return;
     }
     bk::native_quantize_q8_1(w.lat, w.exq, LT, rows, stream_);   // the card's own: after the doorbell, which the CPU waits on

@@ -511,5 +511,237 @@ __global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? 8 : (NWARP == 5 ? 6 :
     }
 }
 
+template<int KIND>
+struct Mul1LaneWin {
+    static constexpr int NW = KIND == 1 ? 2 : (KIND == 2 ? 4 : 6);
+    int idx[NW];
+    int sh[KIND == 1 ? 1 : 2];
+    int off[8];
+    __device__ __forceinline__ Mul1LaneWin(int lane, int k2) {
+        const int W = 4 * k2;
+        const int e0 = 4 * lane * k2;
+        int end[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) end[i] = step_end(k2, i);
+        if constexpr (KIND == 1) {
+            const int e = e0 + end[7];
+            const int hi = (e - 1) >> 5;
+            idx[0] = hi;
+            idx[1] = hi == 0 ? W - 1 : hi - 1;
+            sh[0] = ((hi + 1) << 5) - e;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) off[i] = end[7] - end[i];
+        } else {
+#pragma unroll
+            for (int g = 0; g < 2; ++g) {
+                const int e = e0 + end[4 * g + 3];
+                const int hi = (e - 1) >> 5;
+                const int m1 = hi == 0 ? W - 1 : hi - 1;
+                sh[g] = ((hi + 1) << 5) - e;
+                if constexpr (KIND == 2) {
+                    idx[2 * g] = hi;
+                    idx[2 * g + 1] = m1;
+                } else {
+                    idx[3 * g] = hi;
+                    idx[3 * g + 1] = m1;
+                    idx[3 * g + 2] = m1 == 0 ? W - 1 : m1 - 1;
+                }
+#pragma unroll
+                for (int i = 0; i < 4; ++i) off[4 * g + i] = end[4 * g + 3] - end[4 * g + i];
+            }
+        }
+    }
+    __device__ __forceinline__ void states(const uint32_t (&w)[NW], uint32_t (&st)[8]) const {
+        if constexpr (KIND == 1) {
+            const uint32_t v = __funnelshift_r(w[0], w[1], sh[0]);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) st[i] = (v >> off[i]) & 0xffffu;
+        } else if constexpr (KIND == 2) {
+#pragma unroll
+            for (int g = 0; g < 2; ++g) {
+                const uint32_t v = __funnelshift_r(w[2 * g], w[2 * g + 1], sh[g]);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) st[4 * g + i] = (v >> off[4 * g + i]) & 0xffffu;
+            }
+        } else {
+#pragma unroll
+            for (int g = 0; g < 2; ++g) {
+                const uint64_t x = ((uint64_t) w[3 * g + 1] << 32) | w[3 * g];
+                const uint64_t hi_w = sh[g] == 0 ? 0ull : ((uint64_t) w[3 * g + 2] << (64 - sh[g]));
+                const uint64_t v = (x >> sh[g]) | hi_w;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) st[4 * g + i] = (uint32_t) (v >> off[4 * g + i]) & 0xffffu;
+            }
+        }
+    }
+};
+
+template<int KIND, bool NARROW>
+__device__ __forceinline__ void band_rows_mul1_dyn(const uint32_t* __restrict__ tiles, int k2, int b0, int b1,
+                                                   const ActRef& x, size_t row0, int nc, int n_in, float (*part)[16],
+                                                   int lane) {
+    using LW = Mul1LaneWin<KIND>;
+    const LW lw(lane, k2);
+    const int gid = lane >> 2, tig = lane & 3, nb = n_in / kHad, W = 4 * k2;
+    const int eb = NARROW ? (gid & 3) : gid, ec0 = NARROW ? (2 * tig) & 3 : 2 * tig, ec1 = ec0 + 1;
+    const size_t xrow = (row0 + min(eb, nc - 1)) * (size_t) n_in;
+    const uint2* __restrict__ xh = (const uint2*) ((NARROW && gid >= 4 ? x.lo : x.hi) + xrow) + tig;
+    const uint2* __restrict__ xl = (const uint2*) (x.lo + xrow) + tig;
+    const float* __restrict__ inv0 = x.inv + (row0 + min(ec0, nc - 1)) * (size_t) nb;
+    const float* __restrict__ inv1 = x.inv + (row0 + min(ec1, nc - 1)) * (size_t) nb;
+    float rh[4] = {0.f, 0.f, 0.f, 0.f}, rl[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll 1
+    for (int b = b0; b < b1; ++b) {
+        const uint32_t* __restrict__ tb = tiles + (size_t) (8 * b) * (size_t) W;
+        const float s0 = __ldg(inv0 + b), s1 = __ldg(inv1 + b);
+        float dh[4] = {0.f, 0.f, 0.f, 0.f}, dl[4] = {0.f, 0.f, 0.f, 0.f};
+        if constexpr (KIND == 3) {
+#pragma unroll 1
+            for (int half = 0; half < 2; ++half) {
+                const uint32_t* __restrict__ th = tb + (size_t) (4 * half) * (size_t) W;
+                uint32_t w[4][LW::NW];
+                uint2 h[4], l[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i)
+#pragma unroll
+                    for (int j = 0; j < LW::NW; ++j) w[i][j] = __ldg(th + (size_t) i * (size_t) W + lw.idx[j]);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    h[i] = __ldg(xh + 32 * b + 16 * half + 4 * i);
+                    if constexpr (!NARROW) l[i] = __ldg(xl + 32 * b + 16 * half + 4 * i);
+                }
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    uint32_t st[8], a[4];
+                    lw.states(w[i], st);
+                    tile_frag<0, 0>(st, a);
+                    mma16816(dh, a, h[i].x, h[i].y);
+                    if constexpr (!NARROW) mma16816(dl, a, l[i].x, l[i].y);
+                }
+            }
+        } else {
+            uint32_t w[8][LW::NW];
+            uint2 h[8], l[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+#pragma unroll
+                for (int j = 0; j < LW::NW; ++j) w[i][j] = __ldg(tb + (size_t) i * (size_t) W + lw.idx[j]);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                h[i] = __ldg(xh + 32 * b + 4 * i);
+                if constexpr (!NARROW) l[i] = __ldg(xl + 32 * b + 4 * i);
+            }
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                uint32_t st[8], a[4];
+                lw.states(w[i], st);
+                tile_frag<0, 0>(st, a);
+                mma16816(dh, a, h[i].x, h[i].y);
+                if constexpr (!NARROW) mma16816(dl, a, l[i].x, l[i].y);
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            rh[j] = fmaf(dh[j], j & 1 ? s1 : s0, rh[j]);
+            if constexpr (!NARROW) rl[j] = fmaf(dl[j], j & 1 ? s1 : s0, rl[j]);
+        }
+    }
+    float run[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+        run[j] = rh[j] + (NARROW ? __shfl_xor_sync(0xffffffffu, rh[j], 2) : rl[j]);
+    if (NARROW && tig >= 2) return;
+    if (ec0 < nc) { part[ec0][gid] = run[0]; part[ec0][gid + 8] = run[2]; }
+    if (ec1 < nc) { part[ec1][gid] = run[1]; part[ec1][gid + 8] = run[3]; }
+}
+
+template<int KIND, int NWARP>
+__device__ __forceinline__ void band_entries_mul1_dyn(const uint32_t* __restrict__ tiles, int k2, const ActRef& x,
+                                                      size_t row0, int nc, int n_in, float* __restrict__ out,
+                                                      int n_out, int band, float (*part)[8][16], bool more) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, nb = n_in / kHad;
+    if (nc <= 4)
+        band_rows_mul1_dyn<KIND, true>(tiles, k2, warp * nb / NWARP, (warp + 1) * nb / NWARP, x, row0, nc, n_in,
+                                       part[warp], lane);
+    else
+        band_rows_mul1_dyn<KIND, false>(tiles, k2, warp * nb / NWARP, (warp + 1) * nb / NWARP, x, row0, nc, n_in,
+                                        part[warp], lane);
+    __syncthreads();
+    if (threadIdx.x < 16 * nc) {
+        const int c = threadIdx.x >> 4, o = threadIdx.x & 15;
+        float v = part[0][c][o];
+#pragma unroll
+        for (int w = 1; w < NWARP; ++w) v += part[w][c][o];
+        out[(size_t) c * n_out + 16 * band + o] = v;
+    }
+    if (more) __syncthreads();
+}
+
+struct Mul1V8DevArgs {
+    const unsigned long long* grp_ptr;
+    const int32_t* grp_start;
+    const int32_t* n_groups;
+    const int32_t* ent_dst;
+    const int32_t* ent_expert_ids;
+    const Exl3GatelessDesc* descs;
+    ActRef x;
+    float* out;
+    int n_in, n_out;
+    int is_down;
+};
+
+template<int NWARP>
+__global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? 8 : (NWARP == 5 ? 6 : 4)) exl3_mul1_rows_v8_dev_kernel(
+    Mul1V8DevArgs a) {
+    __shared__ float part[NWARP][8][16];
+    const int band = (int) blockIdx.x, kt_n = a.n_in / 16;
+    pdl_launch_dependents();
+    const int ng0 = *a.n_groups;
+    if ((int) blockIdx.y < ng0) {
+        const int e0 = a.grp_start[blockIdx.y];
+        if (e0 < a.grp_start[blockIdx.y + 1]) {
+            const int ex0 = a.ent_expert_ids[a.ent_dst[e0]];
+            if (ex0 >= 0) {
+                const Exl3GatelessDesc& d0 = a.descs[ex0];
+                const int k2_0 = a.is_down ? (int) d0.down_k2 : (int) d0.up_k2;
+                const size_t moff0 = a.is_down ? (size_t) d0.down_off : (size_t) 0;
+                const char* t0 = (const char*) (a.grp_ptr[blockIdx.y] + moff0) +
+                                 (size_t) band * (size_t) kt_n * (size_t) (4 * k2_0) * sizeof(uint32_t);
+                for (int o = 128 * threadIdx.x; o < kt_n * (4 * k2_0) * 4; o += 128 * blockDim.x)
+                    asm volatile("prefetch.global.L2 [%0];" :: "l"(t0 + o));
+            }
+        }
+    }
+    pdl_wait();
+    const int ng = *a.n_groups;
+    for (int g = (int) blockIdx.y; g < ng; g += (int) gridDim.y) {
+        const int e0 = a.grp_start[g], e1 = a.grp_start[g + 1];
+        if (e0 >= e1) continue;
+        const int ex = a.ent_expert_ids[a.ent_dst[e0]];
+        if (ex < 0) continue;
+        const Exl3GatelessDesc& d = a.descs[ex];
+        const int k2 = a.is_down ? (int) d.down_k2 : (int) d.up_k2;
+        const size_t moff = a.is_down ? (size_t) d.down_off : (size_t) 0;
+        const uint32_t* tiles = (const uint32_t*) (a.grp_ptr[g] + moff) + (size_t) band * (size_t) kt_n * (size_t) (4 * k2);
+        const bool more_groups = g + (int) gridDim.y < ng;
+        if (k2 <= 4) {
+            for (int e = e0; e < e1; e += 8)
+                band_entries_mul1_dyn<1, NWARP>(tiles, k2, a.x, (size_t) e, min(8, e1 - e), a.n_in,
+                                                a.out + (size_t) e * a.n_out, a.n_out, band, part,
+                                                e + 8 < e1 || more_groups);
+        } else if (k2 <= 10) {
+            for (int e = e0; e < e1; e += 8)
+                band_entries_mul1_dyn<2, NWARP>(tiles, k2, a.x, (size_t) e, min(8, e1 - e), a.n_in,
+                                                a.out + (size_t) e * a.n_out, a.n_out, band, part,
+                                                e + 8 < e1 || more_groups);
+        } else {
+            for (int e = e0; e < e1; e += 8)
+                band_entries_mul1_dyn<3, NWARP>(tiles, k2, a.x, (size_t) e, min(8, e1 - e), a.n_in,
+                                                a.out + (size_t) e * a.n_out, a.n_out, band, part,
+                                                e + 8 < e1 || more_groups);
+        }
+    }
+}
+
 }  // namespace
 }  // namespace basalt::kernels

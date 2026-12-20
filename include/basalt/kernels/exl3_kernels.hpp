@@ -90,6 +90,25 @@ void exl3_expert_grouped_v8_dev(int64_t n_embd, int64_t n_ff, const Exl3ExpertDe
                                 void* scratch, float* out, void* stream, int64_t grid_groups = 0,
                                 float swiglu_limit = 0.f);
 
+/// Device descriptor for CUDA-graph-compatible v8 gateless EXL3 (`mul1`) grouped dispatch.
+struct Exl3GatelessDesc {
+    uint32_t vec_off = 0;    ///< byte offset of [suh_u, svh_u, suh_d, svh_d] inside expert blob
+    uint32_t down_off = 0;   ///< byte offset of down matrix inside expert blob
+    uint16_t up_k2 = 0;      ///< EXL3 mul1 k2 (2 * bpw) for up matrix
+    uint16_t down_k2 = 0;    ///< EXL3 mul1 k2 (2 * bpw) for down matrix
+};
+
+/// Build one `Exl3GatelessDesc` for a gateless EXL3 `(gu_type, d_type)` expert at geometry `(n_in, n_out)`.
+Exl3GatelessDesc exl3_gateless_desc(int gu_type, int d_type, int64_t n_in, int64_t n_out);
+
+/// Compacted single-dispatch gateless v8 grouped call using `moe_plan` and per-expert `Exl3GatelessDesc`.
+void exl3_expert_grouped_gateless_v8_dev(int64_t n_in, int64_t n_out, const Exl3GatelessDesc* expert_descs,
+                                         const int32_t* ent_expert_ids, const unsigned long long* grp_ptr,
+                                         const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
+                                         const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries, const float* x,
+                                         void* scratch, float* out, void* stream, int64_t grid_groups = 0,
+                                         float relu2_cap = 0.f);
+
 /// One expert blob's gate and up in the original basis as fp16, interleaved as the prompt path reads them: row 2r =
 /// gate row r, row 2r+1 = up row r, n_embd values each.
 void exl3_dequant_gu_f16(const NativeExpertLayout& L, const void* blob, uint16_t* dst, void* stream);

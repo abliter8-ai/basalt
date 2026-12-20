@@ -74,6 +74,8 @@ int main() {
     }
     // A replay with a missing home, an empty group and a repeated expert. Keep every group's original index.
     namespace m = basalt::models::mistral5;
+    unsigned long long ptr_all[n];
+    std::copy(ptr, ptr + n, ptr_all);
     ptr[1] = 0;
     int32_t route[n] = {4, 1, 0, 4, 2};
     auto* tab = device(n, ptr);
@@ -108,5 +110,78 @@ int main() {
     m::expert_scatter(input, device(n, ids), y, n, d, nullptr);
     check(cudaMemcpy(out.data(), y, out.size() * sizeof(float), cudaMemcpyDeviceToHost));
     if (out != x) return 6;
+
+    // Compacted device-descriptor grouped dispatch parity (all rates + missing home + repeated experts).
+    std::vector<k::Exl3GatelessDesc> descs_h(n);
+    for (int i = 0; i < n; ++i) descs_h[i] = k::exl3_gateless_desc(experts[i].u, experts[i].v, d, f);
+    auto* descs_d = device(n, descs_h.data());
+
+    // 1) All on card, mixed rates (k2 in 4..8 -> KIND=1 and KIND=2), check against scalar ref.
+    for (int i = 0; i < n; ++i) std::copy(experts[i].x.begin(), experts[i].x.end(), x.begin() + i * d);
+    auto* tab_all = device(n, ptr_all);
+    auto* route_all = device(n, ids);
+    auto* d_ptr = device<unsigned long long>(n);
+    auto* d_ng = device<int32_t>(1);
+    auto* d_x = device(x.size(), x.data());
+    check(cudaMemset(y, 0, out.size() * sizeof(float)));
+    k::moe_plan(route_all, n, 1, n, tab_all, d_ptr, bounds, d_ng, dst, tok, nullptr);
+    k::exl3_expert_grouped_gateless_v8_dev(d, f, descs_d, route_all, d_ptr, bounds, d_ng, dst, tok, n, n, d_x, scratch, y,
+                                           nullptr, 0, cap);
+    check(cudaMemcpy(out.data(), y, out.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    for (int i = 0; i < n; ++i)
+        if (!experts[i].check(out.data() + i * d, 0.0001f)) return 7;
+
+    // 2) Missing home (ptr[1] == 0) + repeated expert (route = {4, 1, 0, 4, 2}).
+    auto* d_route = device(n, route);
+    auto* d_tab_miss = device(n, ptr);
+    for (int i = 0; i < n; ++i) std::copy(experts[route[i]].x.begin(), experts[route[i]].x.end(), x.begin() + i * d);
+    check(cudaMemcpy(d_x, x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice));
+    check(cudaMemset(y, 0, out.size() * sizeof(float)));
+    k::moe_plan(d_route, n, 1, n, d_tab_miss, d_ptr, bounds, d_ng, dst, tok, nullptr);
+    k::exl3_expert_grouped_gateless_v8_dev(d, f, descs_d, d_route, d_ptr, bounds, d_ng, dst, tok, n, n, d_x, scratch, y,
+                                           nullptr, 0, cap);
+    check(cudaMemcpy(out.data(), y, out.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    for (int i = 0; i < n; ++i) {
+        if (route[i] == 1) {
+            for (int j = 0; j < d; ++j) if (out[i * d + j] != 0) return 8;
+        } else if (!experts[route[i]].check(out.data() + i * d, 0.0001f)) return 9;
+    }
+
+    // 3) KIND=1 low bitrate (k2=2, k2=3) and KIND=3 high bitrate (k2=12) parity against reference v8.
+    constexpr int kExtraTypes[4] = {162, 163, 170, 172};   // k2 = 2, 3, 10, 12
+    for (int t = 0; t < 4; ++t) {
+        const int ty = kExtraTypes[t];
+        const size_t bl_bytes = cpu::exl3_gateless_blob_bytes(ty, ty, d, f);
+        std::vector<uint8_t> bl(bl_bytes);
+        for (size_t j = 0; j < bl_bytes - cpu::exl3_gateless_vec_bytes(d, f); ++j) bl[j] = (uint8_t) rng();
+        const size_t vo = bl_bytes - cpu::exl3_gateless_vec_bytes(d, f);
+        for (int j = 0; j < 2 * (d + f); ++j) {
+            const bool inp = j < d || (j >= d + f && j < d + 2 * f);
+            float sc = std::uniform_real_distribution<float>(0.6f, 1.4f)(rng) * (inp ? 0.02f : 1.f);
+            exl3_reference::put_f16(bl.data() + vo + 2 * j, rng() & 1 ? sc : -sc);
+        }
+        unsigned long long bptr = (unsigned long long) device(bl.size(), bl.data());
+        int32_t s_arr[2] = {0, 1}, zero = 0, one = 1;
+        uint32_t u_vo = (uint32_t) vo, u_do = (uint32_t) cpu::exl3_matrix_bytes(ty, d, f);
+        k::Exl3RateBucket bk_one{ty, 0, 1, 0};
+        std::vector<float> out_ref(d), out_dev(d);
+        check(cudaMemset(y, 0, d * sizeof(float)));
+        k::exl3_expert_grouped_gateless_v8(d, f, device(1, &bptr), device(2, s_arr), device(1, &one),
+                                           device(1, &zero), device(1, &zero), device(1, &u_vo), device(1, &u_do),
+                                           device(1, &zero), &bk_one, 1, device(1, &zero), &bk_one, 1, 1, d_x,
+                                           scratch, y, nullptr, cap);
+        check(cudaMemcpy(out_ref.data(), y, d * sizeof(float), cudaMemcpyDeviceToHost));
+
+        k::Exl3GatelessDesc ed = k::exl3_gateless_desc(ty, ty, d, f);
+        check(cudaMemset(y, 0, d * sizeof(float)));
+        k::exl3_expert_grouped_gateless_v8_dev(d, f, device(1, &ed), device(1, &zero), device(1, &bptr),
+                                               device(2, s_arr), device(1, &one), device(1, &zero), device(1, &zero),
+                                               1, 1, d_x, scratch, y, nullptr, 0, cap);
+        check(cudaMemcpy(out_dev.data(), y, d * sizeof(float), cudaMemcpyDeviceToHost));
+        for (int j = 0; j < d; ++j) {
+            if (!std::isfinite(out_dev[j]) || std::abs(out_dev[j] - out_ref[j]) > 1e-6f + 0.0001f * std::abs(out_ref[j]))
+                return 10 + t;
+        }
+    }
     return 0;
 }
