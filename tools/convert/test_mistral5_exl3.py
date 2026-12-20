@@ -176,3 +176,23 @@ def test_embedding_and_compact_names(tmp_path):
                      ("2.ffn.shared_w2.trellis", "4.shared_experts.w2.trellis"),
                      ("2.ffn.experts.1.up_proj.trellis", "4.experts.1.w1.trellis")):
         assert A.canonical("model.layers." + src, g, True) == "layers." + dst
+
+
+def test_index_overlay_avoids_duplicate_and_ambiguous(tmp_path):
+    ts, _ = checkpoint(tmp_path)
+    # Place an overlay shard holding a BF16/F32 override of mtp.norm.weight while the base shard
+    # keeps an older copy under the same key (unreferenced once weight_map points to the overlay).
+    norm_vals = np.full(ts["mtp_norm.weight"][1].shape, 2.5, "<f4")
+    overlay_ts = {"mtp.norm.weight": ("F32", norm_vals)}
+    fixture.write_safetensors(tmp_path / "mtp-s125-bf16-overlay.safetensors", overlay_ts)
+    weight_map = {k: "model.safetensors" for k in ts if k != "mtp_norm.weight"}
+    weight_map["mtp.norm.weight"] = "mtp-s125-bf16-overlay.safetensors"
+    ts_with_extra = dict(ts)
+    ts_with_extra["mtp.norm.weight"] = ("F32", np.zeros_like(norm_vals))
+    fixture.write_safetensors(tmp_path / "model.safetensors", ts_with_extra)
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": weight_map}))
+    ck = A.Checkpoint(tmp_path)
+    np.testing.assert_array_equal(ck.values("mtp_norm.weight"), norm_vals)
+    assert "mtp_linear.weight" not in ck.t
+    assert "mtp.fc.trellis" not in ck.t
+    assert "mtp_linear.trellis" in ck.t

@@ -128,17 +128,33 @@ class Checkpoint(M.Checkpoint):
             self.dir = src
             if not (src / "tekken.json").is_file():
                 raise S.ConvertError("missing tekken.json, supply --tokenizer-from")
-        self.files = self.shards = sorted(Path(directory).glob("*.safetensors"))
+        index_path = Path(directory) / "model.safetensors.index.json"
         self.t = {}
-        for path in self.files:
-            header, off = S.read_safetensors_header(path)
-            for k, v in header.items():
-                if k == "__metadata__":
-                    continue
-                if k in self.t:
-                    raise S.ConvertError(f"duplicate tensor {k}")
+        if index_path.is_file():
+            weight_map = json.loads(index_path.read_text()).get("weight_map") or {}
+            if not weight_map:
+                raise S.ConvertError("empty weight_map in model.safetensors.index.json")
+            self.files = self.shards = sorted({Path(directory) / rel for rel in weight_map.values()})
+            headers = {path: S.read_safetensors_header(path) for path in self.files}
+            for k, rel in weight_map.items():
+                path = Path(directory) / rel
+                header, off = headers[path]
+                if k not in header:
+                    raise S.ConvertError(f"model.safetensors.index.json maps {k} to {rel}, missing in shard")
+                v = header[k]
                 a, b = v["data_offsets"]
                 self.t[k] = (path, off + a, v["dtype"], v["shape"], b - a)
+        else:
+            self.files = self.shards = sorted(Path(directory).glob("*.safetensors"))
+            for path in self.files:
+                header, off = S.read_safetensors_header(path)
+                for k, v in header.items():
+                    if k == "__metadata__":
+                        continue
+                    if k in self.t:
+                        raise S.ConvertError(f"duplicate tensor {k}")
+                    a, b = v["data_offsets"]
+                    self.t[k] = (path, off + a, v["dtype"], v["shape"], b - a)
         E.Exl3Checkpoint._check_extents(self)
         E.Exl3Checkpoint._check_markers(self)
         self.params["mtp"] = {"n_layers": 1, "depth": 3} if any(
