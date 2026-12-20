@@ -23,16 +23,19 @@ namespace basalt::models::mistral5 {
 
 constexpr int64_t kDefaultContext = 32768;
 constexpr int kMaxSecondCards = 5;   // --gpu-mode peer: the experts' blocks of layers on up to five cards beside the main one
-/// MTP drafts after an anchor at most (the pack's depth caps it).
-constexpr int kMaxDrafts = 3;
+/// MTP drafts after an anchor at most.
+constexpr int kMaxDrafts = 6;
 // a subset draft head's spare rows (spec::DraftCtx), of which a prompt may take kDraftCtxPromptRows; the target's picks
 // are given rows kDraftCtxMin at a time
 constexpr int64_t kDraftCtxRows = 512, kDraftCtxPromptRows = 384, kDraftCtxMin = 4;
 
-/// An MXFP8 matrix (type 46) [rows][K] on the card.
+/// An MXFP8 matrix (type 46) or 1..4 native EXL3 slices [rows][K] on the card.
 struct Mx8 {
     const uint8_t* w = nullptr;
     int64_t rows = 0, K = 0;
+    int exl3_n = 0;
+    basalt::kernels::Exl3DenseSlice exl3[4] = {};
+    bool is_exl3() const { return exl3_n > 0; }
 };
 /// A BF16 matrix [rows][K] on the card.
 struct Bf16 {
@@ -132,6 +135,7 @@ public:
     int stage_experts() const { return stage_experts_; }
     uint64_t stage_slot() const { return stage_slot_; }
     bool experts_off() const;
+    bool has_exl3_dense() const { return has_exl3_dense_; }
     uint64_t weight_bytes() const { return weight_bytes_; }
     ImageEncoder& encoder() const { return vis_; }
     /// The slots a start runs (--max-running): each a session; with more than one, their windows batch.
@@ -189,6 +193,7 @@ private:
     int32_t* dctx_ids_ = nullptr;      // the spare rows' tokens, staged for their gather
     int32_t* dctx_host_ = nullptr;     // page-locked: their copy's source
     std::mutex dctx_mu_;
+    bool has_exl3_dense_ = false;
     float *readout_ = nullptr, *output_norm_ = nullptr;
     uint64_t weight_bytes_ = 0;
     KvFmt kv_ = KvFmt::Fp8;

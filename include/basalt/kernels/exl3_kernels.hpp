@@ -125,4 +125,34 @@ void exl3_dequant_down_f16_multi(const NativeExpertLayout& L, const void* const*
 void exl3_dequant_mat_f16_multi(int type, int64_t n_in, int64_t n_out, size_t mat_off, size_t suh_off, size_t svh_off,
                                const void* const* blobs, uint16_t* const* dst, int n, void* stream);
 
+/// Dequantize a single EXL3 mul1 matrix (`[n_out/16][n_in/16][4*k2]`, separate suh/svh pointers) to row-major FP16.
+void exl3_dequant_slice_f16(int type, int64_t n_in, int64_t n_out, const void* trellis, const void* suh, const void* svh,
+                            uint16_t* dst, void* stream);
+
+/// One output-row slice of a dense EXL3 projection (up to 4 slices sharing input `x`, e.g. fused QKV+gate).
+struct Exl3DenseSlice {
+    const void* trellis = nullptr;   ///< [n_out/16][n_in/16][4*k2] uint32 (16-byte aligned)
+    const void* suh = nullptr;       ///< fp16 [n_in]
+    const void* svh = nullptr;       ///< fp16 [n_out]
+    int type = 0;                    ///< EXL3 mul1 type (160 + k2)
+    int n_out = 0;                   ///< slice output rows (multiple of 128)
+};
+
+/// Scratch bytes needed by `exl3_dense_gemv` for at most `max_ncols` (clamped at 8) columns and `max_slices` slices.
+size_t exl3_dense_scratch_bytes(int64_t n_in, int64_t n_out_total, int max_ncols = 8, int max_slices = 4);
+
+/// Dense EXL3 decode GEMV over 1..4 slices sharing `x [ncols, n_in]` into `y [ncols, ld_out]` (row-major).
+void exl3_dense_gemv(int n_in, int n_slices, const Exl3DenseSlice* slices, const float* x, float* y, int ld_out,
+                     int ncols, void* scratch, void* stream);
+
+/// Dequantize `row_ids[0..n_rows)` of an EXL3 mul1 matrix into MXFP8 rows (type 46, 132 B per 128 cols).
+/// When `tmp_f16 != nullptr`, processes `chunk_rows` rows at a time (fast for bulk startup gather);
+/// when `tmp_f16 == nullptr`, decodes only requested 128-row blocks in-place (zero temp memory, ideal for small dynamic updates).
+void exl3_dequant_rows_to_mx8(int type, const void* trellis, const void* suh, const void* svh, int64_t n_in,
+                              int64_t n_out, const int32_t* row_ids, int64_t n_rows, uint8_t* dst_mx8,
+                              uint16_t* tmp_f16, int64_t chunk_rows, void* stream);
+
+/// Elementwise FP32 -> IEEE FP16 conversion (row-major prompt activations).
+void exl3_f32_to_f16(const float* src, uint16_t* dst, int64_t n, void* stream);
+
 }  // namespace basalt::kernels

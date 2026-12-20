@@ -743,5 +743,460 @@ __global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? 8 : (NWARP == 5 ? 6 :
     }
 }
 
+__device__ __forceinline__ uint4 exl3_ld_cs_u4(const uint4* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint4 v;
+    asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(p));
+    return v;
+#else
+    return *p;
+#endif
+}
+
+template<int KIND>
+__device__ __forceinline__ void exl3_states_smem(const uint32_t* sm_tile, const Mul1LaneWin<KIND>& lw,
+                                                 uint32_t (&st)[8]) {
+    uint32_t w[Mul1LaneWin<KIND>::NW];
+#pragma unroll
+    for (int j = 0; j < Mul1LaneWin<KIND>::NW; ++j) w[j] = sm_tile[lw.idx[j]];
+    lw.states(w, st);
+}
+
+// Evaluate Hadamard blocks [b_abs0, b_abs0 + b_count) using tiles preloaded in SMEM starting at sm_blocks
+// (where block b_abs0 starts at sm_blocks[b_rel0 * 8 * 4 * k2]).
+template<int KIND, bool NARROW, bool DIRECT_OUT>
+__device__ __forceinline__ void exl3_smem_band_eval(
+    const uint32_t* __restrict__ sm_blocks, int k2, int b_rel0, int b_count, int b_abs0, const ActRef& x,
+    size_t row0, int nc, int n_in, float* __restrict__ out, int n_out, int band, float (*part)[16], int lane) {
+    using LW = Mul1LaneWin<KIND>;
+    const LW lw(lane, k2);
+    const int gid = lane >> 2, tig = lane & 3, nb = n_in / kHad, W = 4 * k2;
+    const int eb = NARROW ? (gid & 3) : gid, ec0 = NARROW ? (2 * tig) & 3 : 2 * tig, ec1 = ec0 + 1;
+    const size_t xrow = (row0 + min(eb, nc - 1)) * (size_t) n_in;
+    const uint2* __restrict__ xh = (const uint2*) ((NARROW && gid >= 4 ? x.lo : x.hi) + xrow) + tig;
+    const uint2* __restrict__ xl = (const uint2*) (x.lo + xrow) + tig;
+    const float* __restrict__ inv0 = x.inv + (row0 + min(ec0, nc - 1)) * (size_t) nb;
+    const float* __restrict__ inv1 = x.inv + (row0 + min(ec1, nc - 1)) * (size_t) nb;
+    float rh[4] = {0.f, 0.f, 0.f, 0.f}, rl[4] = {0.f, 0.f, 0.f, 0.f};
+
+#pragma unroll 1
+    for (int bi = 0; bi < b_count; ++bi) {
+        const int b = b_abs0 + bi;
+        const uint32_t* __restrict__ tb = sm_blocks + (size_t) (8 * (b_rel0 + bi)) * (size_t) W;
+        const float s0 = __ldg(inv0 + b), s1 = __ldg(inv1 + b);
+        float dh[4] = {0.f, 0.f, 0.f, 0.f}, dl[4] = {0.f, 0.f, 0.f, 0.f};
+        uint2 h[8], l[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            h[i] = __ldg(xh + 32 * b + 4 * i);
+            if constexpr (!NARROW) l[i] = __ldg(xl + 32 * b + 4 * i);
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            uint32_t st[8], a[4];
+            exl3_states_smem<KIND>(tb + (size_t) i * (size_t) W, lw, st);
+            tile_frag<0, 0>(st, a);
+            mma16816(dh, a, h[i].x, h[i].y);
+            if constexpr (!NARROW) mma16816(dl, a, l[i].x, l[i].y);
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            rh[j] = fmaf(dh[j], j & 1 ? s1 : s0, rh[j]);
+            if constexpr (!NARROW) rl[j] = fmaf(dl[j], j & 1 ? s1 : s0, rl[j]);
+        }
+    }
+    float run[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+        run[j] = rh[j] + (NARROW ? __shfl_xor_sync(0xffffffffu, rh[j], 2) : rl[j]);
+    if (NARROW && tig >= 2) return;
+    if constexpr (DIRECT_OUT) {
+        if (ec0 < nc) {
+            out[(size_t) ec0 * n_out + 16 * band + gid] = run[0];
+            out[(size_t) ec0 * n_out + 16 * band + gid + 8] = run[2];
+        }
+        if (ec1 < nc) {
+            out[(size_t) ec1 * n_out + 16 * band + gid] = run[1];
+            out[(size_t) ec1 * n_out + 16 * band + gid + 8] = run[3];
+        }
+    } else {
+        if (ec0 < nc) {
+            part[ec0][gid] = run[0];
+            part[ec0][gid + 8] = run[2];
+        }
+        if (ec1 < nc) {
+            part[ec1][gid] = run[1];
+            part[ec1][gid + 8] = run[3];
+        }
+    }
+}
+
+// Coalesced SMEM-uint4 per-warp Hadamard-block kernel (1 warp = 1 band, no cross-warp K split).
+// Supports k2 in 2..16 via [WPB][128] uint4s (8 KiB total SMEM at WPB=4). Ideal for narrow-K UP at low active groups.
+template<int V> struct Exl3IntTag { static constexpr int value = V; };
+template<bool V> struct Exl3BoolTag { static constexpr bool value = V; };
+
+template<int WPB, int MIN_BLKS>
+__global__ void __launch_bounds__(32 * WPB, MIN_BLKS) exl3_up_warpblock_smem_kernel(Mul1V8DevArgs a) {
+    __shared__ uint4 sm4[WPB][128];
+    pdl_launch_dependents();
+    pdl_wait();
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    const int band = (int) blockIdx.x * WPB + warp;
+    if (16 * band >= a.n_out) return;
+    const int kt_n = a.n_in / 16, nb = a.n_in / kHad;
+    const int ng = *a.n_groups;
+    uint32_t* my_sm = reinterpret_cast<uint32_t*>(sm4[warp]);
+
+    for (int g = (int) blockIdx.y; g < ng; g += (int) gridDim.y) {
+        const int e0 = a.grp_start[g], e1 = a.grp_start[g + 1];
+        if (e0 >= e1) continue;
+        const int ex = a.ent_expert_ids[a.ent_dst[e0]];
+        if (ex < 0) continue;
+        const Exl3GatelessDesc& d = a.descs[ex];
+        const int k2 = a.is_down ? (int) d.down_k2 : (int) d.up_k2;
+        const size_t moff = a.is_down ? (size_t) d.down_off : (size_t) 0;
+        const int blk_u4 = 8 * k2;
+        const uint4* base4 = reinterpret_cast<const uint4*>(
+            (const uint32_t*) (a.grp_ptr[g] + moff) + (size_t) band * (size_t) kt_n * (size_t) (4 * k2));
+        for (int e = e0; e < e1; e += 8) {
+            const int nc = min(8, e1 - e);
+            float* out_e = a.out + (size_t) e * a.n_out;
+            auto run_e = [&](auto tag_k, auto tag_n) {
+                constexpr int KIND = decltype(tag_k)::value;
+                constexpr bool NARROW = decltype(tag_n)::value;
+                using LW = Mul1LaneWin<KIND>;
+                const LW lw(lane, k2);
+                const int gid = lane >> 2, tig = lane & 3, W = 4 * k2;
+                const int eb = NARROW ? (gid & 3) : gid, ec0 = NARROW ? (2 * tig) & 3 : 2 * tig, ec1 = ec0 + 1;
+                const size_t xrow = ((size_t) e + min(eb, nc - 1)) * (size_t) a.n_in;
+                const uint2* __restrict__ xh = (const uint2*) ((NARROW && gid >= 4 ? a.x.lo : a.x.hi) + xrow) + tig;
+                const uint2* __restrict__ xl = (const uint2*) (a.x.lo + xrow) + tig;
+                const float* __restrict__ inv0 = a.x.inv + ((size_t) e + min(ec0, nc - 1)) * (size_t) nb;
+                const float* __restrict__ inv1 = a.x.inv + ((size_t) e + min(ec1, nc - 1)) * (size_t) nb;
+                float rh[4] = {0.f, 0.f, 0.f, 0.f}, rl[4] = {0.f, 0.f, 0.f, 0.f};
+                for (int b = 0; b < nb; ++b) {
+                    const uint4* bsrc = base4 + (size_t) b * (size_t) blk_u4;
+                    for (int idx = lane; idx < blk_u4; idx += 32) sm4[warp][idx] = exl3_ld_cs_u4(bsrc + idx);
+                    __syncwarp();
+                    const float s0 = __ldg(inv0 + b), s1 = __ldg(inv1 + b);
+                    float dh[4] = {0.f, 0.f, 0.f, 0.f}, dl[4] = {0.f, 0.f, 0.f, 0.f};
+                    uint2 h[8], l[8];
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        h[i] = __ldg(xh + 32 * b + 4 * i);
+                        if constexpr (!NARROW) l[i] = __ldg(xl + 32 * b + 4 * i);
+                    }
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        uint32_t st[8], a4[4];
+                        exl3_states_smem<KIND>(my_sm + (size_t) i * (size_t) W, lw, st);
+                        tile_frag<0, 0>(st, a4);
+                        mma16816(dh, a4, h[i].x, h[i].y);
+                        if constexpr (!NARROW) mma16816(dl, a4, l[i].x, l[i].y);
+                    }
+                    __syncwarp();
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        rh[j] = fmaf(dh[j], j & 1 ? s1 : s0, rh[j]);
+                        if constexpr (!NARROW) rl[j] = fmaf(dl[j], j & 1 ? s1 : s0, rl[j]);
+                    }
+                }
+                float run[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    run[j] = rh[j] + (NARROW ? __shfl_xor_sync(0xffffffffu, rh[j], 2) : rl[j]);
+                if (NARROW && tig >= 2) return;
+                if (ec0 < nc) {
+                    out_e[(size_t) ec0 * a.n_out + 16 * band + gid] = run[0];
+                    out_e[(size_t) ec0 * a.n_out + 16 * band + gid + 8] = run[2];
+                }
+                if (ec1 < nc) {
+                    out_e[(size_t) ec1 * a.n_out + 16 * band + gid] = run[1];
+                    out_e[(size_t) ec1 * a.n_out + 16 * band + gid + 8] = run[3];
+                }
+            };
+            if (k2 <= 4) {
+                if (nc <= 4) run_e(Exl3IntTag<1>{}, Exl3BoolTag<true>{});
+                else run_e(Exl3IntTag<1>{}, Exl3BoolTag<false>{});
+            } else if (k2 <= 10) {
+                if (nc <= 4) run_e(Exl3IntTag<2>{}, Exl3BoolTag<true>{});
+                else run_e(Exl3IntTag<2>{}, Exl3BoolTag<false>{});
+            } else {
+                if (nc <= 4) run_e(Exl3IntTag<3>{}, Exl3BoolTag<true>{});
+                else run_e(Exl3IntTag<3>{}, Exl3BoolTag<false>{});
+            }
+        }
+    }
+}
+
+// Cooperative full-band SMEM-uint4 kernel for narrow-K UP (nb = 6, WPB = BW warps = BW bands).
+// Loads all BW consecutive bands in a single coalesced uint4 sweep (<= 24 KiB dynamic SMEM at BW=4, k2<=8).
+// For k2 > 8, falls back to chunked 3-block rounds inside the same 24 KiB SMEM budget.
+template<int BW, int MIN_BLKS>
+__global__ void __launch_bounds__(32 * BW, MIN_BLKS) exl3_up_fullband_smem_kernel(Mul1V8DevArgs a) {
+    extern __shared__ uint4 sm4[];
+    uint32_t* sm32 = reinterpret_cast<uint32_t*>(sm4);
+    pdl_launch_dependents();
+    pdl_wait();
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    const int band0 = (int) blockIdx.x * BW;
+    const int kt_n = a.n_in / 16, nb = a.n_in / kHad;
+    const int ng = *a.n_groups;
+
+    for (int g = (int) blockIdx.y; g < ng; g += (int) gridDim.y) {
+        const int e0 = a.grp_start[g], e1 = a.grp_start[g + 1];
+        if (e0 >= e1) continue;
+        const int ex = a.ent_expert_ids[a.ent_dst[e0]];
+        if (ex < 0) continue;
+        const Exl3GatelessDesc& d = a.descs[ex];
+        const int k2 = (int) d.up_k2;
+        const int band = band0 + warp;
+        if (k2 <= 8 && a.n_in == 768) {
+            const size_t band_u4 = (size_t) kt_n * (size_t) k2;
+            const size_t tot_u4 = (size_t) BW * band_u4;
+            const uint4* src4 = reinterpret_cast<const uint4*>(
+                (const uint32_t*) (a.grp_ptr[g]) + (size_t) band0 * (size_t) kt_n * (size_t) (4 * k2));
+            for (size_t idx = tid; idx < tot_u4; idx += 32 * BW) sm4[idx] = exl3_ld_cs_u4(src4 + idx);
+            __syncthreads();
+            const uint32_t* band_sm = sm32 + (size_t) warp * band_u4 * 4;
+            for (int e = e0; e < e1; e += 8) {
+                const int nc = min(8, e1 - e);
+                float* out_e = a.out + (size_t) e * a.n_out;
+                if (k2 <= 4) {
+                    if (nc <= 4) exl3_smem_band_eval<1, true, true>(band_sm, k2, 0, nb, 0, a.x, (size_t) e, nc, a.n_in, out_e, a.n_out, band, nullptr, lane);
+                    else exl3_smem_band_eval<1, false, true>(band_sm, k2, 0, nb, 0, a.x, (size_t) e, nc, a.n_in, out_e, a.n_out, band, nullptr, lane);
+                } else {
+                    if (nc <= 4) exl3_smem_band_eval<2, true, true>(band_sm, k2, 0, nb, 0, a.x, (size_t) e, nc, a.n_in, out_e, a.n_out, band, nullptr, lane);
+                    else exl3_smem_band_eval<2, false, true>(band_sm, k2, 0, nb, 0, a.x, (size_t) e, nc, a.n_in, out_e, a.n_out, band, nullptr, lane);
+                }
+            }
+            if (g + (int) gridDim.y < ng) __syncthreads();
+        } else {
+            // Safe 1-block-per-warp streaming for k2 > 8 (8*k2 <= 128 uint4s -> 8 KiB for 4 warps).
+            const int blk_u4 = 8 * k2;
+            const uint4* base4 = reinterpret_cast<const uint4*>(
+                (const uint32_t*) (a.grp_ptr[g]) + (size_t) band * (size_t) kt_n * (size_t) (4 * k2));
+            uint4* my_sm4 = sm4 + (size_t) warp * 128;
+            uint32_t* my_sm = reinterpret_cast<uint32_t*>(my_sm4);
+            for (int e = e0; e < e1; e += 8) {
+                const int nc = min(8, e1 - e);
+                float* out_e = a.out + (size_t) e * a.n_out;
+                const int kind_tag = k2 <= 10 ? 2 : 3;
+                auto run_e = [&](auto tag_k, auto tag_n) {
+                    constexpr int KIND = decltype(tag_k)::value;
+                    constexpr bool NARROW = decltype(tag_n)::value;
+                    using LW = Mul1LaneWin<KIND>;
+                    const LW lw(lane, k2);
+                    const int gid = lane >> 2, tig = lane & 3, W = 4 * k2;
+                    const int eb = NARROW ? (gid & 3) : gid, ec0 = NARROW ? (2 * tig) & 3 : 2 * tig, ec1 = ec0 + 1;
+                    const size_t xrow = ((size_t) e + min(eb, nc - 1)) * (size_t) a.n_in;
+                    const uint2* __restrict__ xh = (const uint2*) ((NARROW && gid >= 4 ? a.x.lo : a.x.hi) + xrow) + tig;
+                    const uint2* __restrict__ xl = (const uint2*) (a.x.lo + xrow) + tig;
+                    const float* __restrict__ inv0 = a.x.inv + ((size_t) e + min(ec0, nc - 1)) * (size_t) nb;
+                    const float* __restrict__ inv1 = a.x.inv + ((size_t) e + min(ec1, nc - 1)) * (size_t) nb;
+                    float rh[4] = {0.f, 0.f, 0.f, 0.f}, rl[4] = {0.f, 0.f, 0.f, 0.f};
+                    for (int b = 0; b < nb; ++b) {
+                        const uint4* bsrc = base4 + (size_t) b * (size_t) blk_u4;
+                        for (int idx = lane; idx < blk_u4; idx += 32) my_sm4[idx] = exl3_ld_cs_u4(bsrc + idx);
+                        __syncwarp();
+                        const float s0 = __ldg(inv0 + b), s1 = __ldg(inv1 + b);
+                        float dh[4] = {0.f, 0.f, 0.f, 0.f}, dl[4] = {0.f, 0.f, 0.f, 0.f};
+                        uint2 h[8], l[8];
+#pragma unroll
+                        for (int i = 0; i < 8; ++i) {
+                            h[i] = __ldg(xh + 32 * b + 4 * i);
+                            if constexpr (!NARROW) l[i] = __ldg(xl + 32 * b + 4 * i);
+                        }
+#pragma unroll
+                        for (int i = 0; i < 8; ++i) {
+                            uint32_t st[8], a4[4];
+                            exl3_states_smem<KIND>(my_sm + (size_t) i * (size_t) W, lw, st);
+                            tile_frag<0, 0>(st, a4);
+                            mma16816(dh, a4, h[i].x, h[i].y);
+                            if constexpr (!NARROW) mma16816(dl, a4, l[i].x, l[i].y);
+                        }
+                        __syncwarp();
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            rh[j] = fmaf(dh[j], j & 1 ? s1 : s0, rh[j]);
+                            if constexpr (!NARROW) rl[j] = fmaf(dl[j], j & 1 ? s1 : s0, rl[j]);
+                        }
+                    }
+                    float run[4];
+#pragma unroll
+                    for (int j = 0; j < 4; ++j)
+                        run[j] = rh[j] + (NARROW ? __shfl_xor_sync(0xffffffffu, rh[j], 2) : rl[j]);
+                    if (NARROW && tig >= 2) return;
+                    if (ec0 < nc) {
+                        out_e[(size_t) ec0 * a.n_out + 16 * band + gid] = run[0];
+                        out_e[(size_t) ec0 * a.n_out + 16 * band + gid + 8] = run[2];
+                    }
+                    if (ec1 < nc) {
+                        out_e[(size_t) ec1 * a.n_out + 16 * band + gid] = run[1];
+                        out_e[(size_t) ec1 * a.n_out + 16 * band + gid + 8] = run[3];
+                    }
+                };
+                if (kind_tag == 2) {
+                    if (nc <= 4) run_e(Exl3IntTag<2>{}, Exl3BoolTag<true>{});
+                    else run_e(Exl3IntTag<2>{}, Exl3BoolTag<false>{});
+                } else {
+                    if (nc <= 4) run_e(Exl3IntTag<3>{}, Exl3BoolTag<true>{});
+                    else run_e(Exl3IntTag<3>{}, Exl3BoolTag<false>{});
+                }
+            }
+            if (g + (int) gridDim.y < ng) __syncthreads();
+        }
+    }
+}
+
+// Cooperative full/chunked SMEM-uint4 CTA kernel for wide-K DOWN (nb = 32, WPB = 8 -> 1 band/CTA).
+// Loads all 32 Hadamard blocks in 1 coalesced sweep (<= 32 KiB SMEM) for k2 <= 8, or 2x16-block chunks for k2 > 8.
+template<int WPB, int MIN_BLKS>
+__global__ void __launch_bounds__(32 * WPB, MIN_BLKS) exl3_down_smem_kernel(Mul1V8DevArgs a) {
+    extern __shared__ uint4 sm4[];
+    __shared__ float part[WPB][8][16];
+    uint32_t* sm32 = reinterpret_cast<uint32_t*>(sm4);
+    pdl_launch_dependents();
+    pdl_wait();
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    const int band = (int) blockIdx.x;
+    const int kt_n = a.n_in / 16, nb = a.n_in / kHad;
+    const int ng = *a.n_groups;
+
+    for (int g = (int) blockIdx.y; g < ng; g += (int) gridDim.y) {
+        const int e0 = a.grp_start[g], e1 = a.grp_start[g + 1];
+        if (e0 >= e1) continue;
+        const int ex = a.ent_expert_ids[a.ent_dst[e0]];
+        if (ex < 0) continue;
+        const Exl3GatelessDesc& d = a.descs[ex];
+        const int k2 = (int) d.down_k2;
+        const int W = 4 * k2;
+        const uint4* base4 = reinterpret_cast<const uint4*>(
+            (const uint32_t*) (a.grp_ptr[g] + d.down_off) + (size_t) band * (size_t) kt_n * (size_t) W);
+        if (k2 <= 8 && nb == 32) {
+            constexpr int W_PER = 32 / WPB;
+            const size_t chunk_u4 = (size_t) 32 * 8 * (size_t) k2;
+            for (size_t idx = tid; idx < chunk_u4; idx += 32 * WPB) sm4[idx] = exl3_ld_cs_u4(base4 + idx);
+            __syncthreads();
+            for (int e = e0; e < e1; e += 8) {
+                const int nc = min(8, e1 - e);
+                float* out_e = a.out + (size_t) e * a.n_out;
+                const int b0 = warp * W_PER;
+                if (k2 <= 4) {
+                    if (nc <= 4) exl3_smem_band_eval<1, true, false>(sm32, k2, b0, W_PER, b0, a.x, (size_t) e, nc, a.n_in, out_e, a.n_out, band, part[warp], lane);
+                    else exl3_smem_band_eval<1, false, false>(sm32, k2, b0, W_PER, b0, a.x, (size_t) e, nc, a.n_in, out_e, a.n_out, band, part[warp], lane);
+                } else {
+                    if (nc <= 4) exl3_smem_band_eval<2, true, false>(sm32, k2, b0, W_PER, b0, a.x, (size_t) e, nc, a.n_in, out_e, a.n_out, band, part[warp], lane);
+                    else exl3_smem_band_eval<2, false, false>(sm32, k2, b0, W_PER, b0, a.x, (size_t) e, nc, a.n_in, out_e, a.n_out, band, part[warp], lane);
+                }
+                __syncthreads();
+                if (tid < 16 * nc) {
+                    const int c = tid >> 4, o = tid & 15;
+                    float v = part[0][c][o];
+#pragma unroll
+                    for (int w = 1; w < WPB; ++w) v += part[w][c][o];
+                    out_e[(size_t) c * a.n_out + 16 * band + o] = v;
+                }
+                if (e + 8 < e1) __syncthreads();
+            }
+            if (g + (int) gridDim.y < ng) __syncthreads();
+        } else {
+            // 16-block chunked path (fits k2 <= 16 inside 32 KiB SMEM).
+            constexpr int CH = 16;
+            constexpr int W_PER = CH / WPB;
+            const size_t chunk_u4 = (size_t) CH * 8 * (size_t) k2;
+            for (int e = e0; e < e1; e += 8) {
+                const int nc = min(8, e1 - e);
+                float* out_e = a.out + (size_t) e * a.n_out;
+                float acc_rh[4] = {0.f, 0.f, 0.f, 0.f}, acc_rl[4] = {0.f, 0.f, 0.f, 0.f};
+                auto eval_chunk = [&](auto tag_k, auto tag_n) {
+                    constexpr int KIND = decltype(tag_k)::value;
+                    constexpr bool NARROW = decltype(tag_n)::value;
+                    using LW = Mul1LaneWin<KIND>;
+                    const LW lw(lane, k2);
+                    const int gid = lane >> 2, tig = lane & 3;
+                    const int eb = NARROW ? (gid & 3) : gid, ec0 = NARROW ? (2 * tig) & 3 : 2 * tig, ec1 = ec0 + 1;
+                    const size_t xrow = ((size_t) e + min(eb, nc - 1)) * (size_t) a.n_in;
+                    const uint2* __restrict__ xh = (const uint2*) ((NARROW && gid >= 4 ? a.x.lo : a.x.hi) + xrow) + tig;
+                    const uint2* __restrict__ xl = (const uint2*) (a.x.lo + xrow) + tig;
+                    const float* __restrict__ inv0 = a.x.inv + ((size_t) e + min(ec0, nc - 1)) * (size_t) nb;
+                    const float* __restrict__ inv1 = a.x.inv + ((size_t) e + min(ec1, nc - 1)) * (size_t) nb;
+                    for (int bc = 0; bc < nb; bc += CH) {
+                        const uint4* csrc = base4 + (size_t) bc * 8 * (size_t) k2;
+                        for (size_t idx = tid; idx < chunk_u4; idx += 32 * WPB) sm4[idx] = exl3_ld_cs_u4(csrc + idx);
+                        __syncthreads();
+                        const int b0_rel = warp * W_PER;
+                        for (int bi = 0; bi < W_PER; ++bi) {
+                            const int b = bc + b0_rel + bi;
+                            const uint32_t* tb = sm32 + (size_t) (8 * (b0_rel + bi)) * (size_t) W;
+                            const float s0 = __ldg(inv0 + b), s1 = __ldg(inv1 + b);
+                            float dh[4] = {0.f, 0.f, 0.f, 0.f}, dl[4] = {0.f, 0.f, 0.f, 0.f};
+                            uint2 h[8], l[8];
+#pragma unroll
+                            for (int i = 0; i < 8; ++i) {
+                                h[i] = __ldg(xh + 32 * b + 4 * i);
+                                if constexpr (!NARROW) l[i] = __ldg(xl + 32 * b + 4 * i);
+                            }
+#pragma unroll
+                            for (int i = 0; i < 8; ++i) {
+                                uint32_t st[8], a4[4];
+                                exl3_states_smem<KIND>(tb + (size_t) i * (size_t) W, lw, st);
+                                tile_frag<0, 0>(st, a4);
+                                mma16816(dh, a4, h[i].x, h[i].y);
+                                if constexpr (!NARROW) mma16816(dl, a4, l[i].x, l[i].y);
+                            }
+#pragma unroll
+                            for (int j = 0; j < 4; ++j) {
+                                acc_rh[j] = fmaf(dh[j], j & 1 ? s1 : s0, acc_rh[j]);
+                                if constexpr (!NARROW) acc_rl[j] = fmaf(dl[j], j & 1 ? s1 : s0, acc_rl[j]);
+                            }
+                        }
+                        if (bc + CH < nb) __syncthreads();
+                    }
+                    float run[4];
+#pragma unroll
+                    for (int j = 0; j < 4; ++j)
+                        run[j] = acc_rh[j] + (NARROW ? __shfl_xor_sync(0xffffffffu, acc_rh[j], 2) : acc_rl[j]);
+                    if (!(NARROW && tig >= 2)) {
+                        if (ec0 < nc) {
+                            part[warp][ec0][gid] = run[0];
+                            part[warp][ec0][gid + 8] = run[2];
+                        }
+                        if (ec1 < nc) {
+                            part[warp][ec1][gid] = run[1];
+                            part[warp][ec1][gid + 8] = run[3];
+                        }
+                    }
+                };
+                if (k2 <= 4) {
+                    if (nc <= 4) eval_chunk(Exl3IntTag<1>{}, Exl3BoolTag<true>{});
+                    else eval_chunk(Exl3IntTag<1>{}, Exl3BoolTag<false>{});
+                } else if (k2 <= 10) {
+                    if (nc <= 4) eval_chunk(Exl3IntTag<2>{}, Exl3BoolTag<true>{});
+                    else eval_chunk(Exl3IntTag<2>{}, Exl3BoolTag<false>{});
+                } else {
+                    if (nc <= 4) eval_chunk(Exl3IntTag<3>{}, Exl3BoolTag<true>{});
+                    else eval_chunk(Exl3IntTag<3>{}, Exl3BoolTag<false>{});
+                }
+                __syncthreads();
+                if (tid < 16 * nc) {
+                    const int c = tid >> 4, o = tid & 15;
+                    float v = part[0][c][o];
+#pragma unroll
+                    for (int w = 1; w < WPB; ++w) v += part[w][c][o];
+                    out_e[(size_t) c * a.n_out + 16 * band + o] = v;
+                }
+                if (e + 8 < e1 || g + (int) gridDim.y < ng) __syncthreads();
+            }
+        }
+    }
+}
+
 }  // namespace
 }  // namespace basalt::kernels

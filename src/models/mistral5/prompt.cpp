@@ -154,6 +154,9 @@ constexpr int kDq = 4, kTile = 256;
 static size_t trellis_bytes(const Geometry& g) {
     return 4ull * kDq * g.n_latent * g.n_ff_exp + 6ull * kTile * std::max(g.n_latent, g.n_ff_exp);
 }
+static size_t exl3_act_bytes(const Geometry& g, int rows) {
+    return (size_t) rows * (size_t) g.n_embd * sizeof(uint16_t);
+}
 
 // Placement budget before sharing buffers (the staging apart).
 uint64_t PromptPath::buffer_bytes(const Geometry& g, int64_t context, int rows) {
@@ -161,7 +164,7 @@ uint64_t PromptPath::buffer_bytes(const Geometry& g, int64_t context, int rows) 
     uint64_t sum = prompt_work_bytes(g, rows, context, false);
     sum += input_bytes(g, R, false);
     sum += 16 + bk::moe_sort_scratch((int) P, g.n_expert) + 2 * (uint64_t) (g.n_expert + 1) * 4 + 3 * (uint64_t) P * 4 + 6 * 256;
-    if (g.exl3) sum += trellis_bytes(g);
+    if (g.exl3) sum += trellis_bytes(g) + exl3_act_bytes(g, rows);
     sum += 2 * (uint64_t) g.n_moe * g.n_expert * sizeof(void*);
     sum += kBlasWorkspace;
     return sum + 32 * kMiB;   // the allocations' granules
@@ -215,7 +218,13 @@ cudaError_t PromptPath::alloc_all() {
     eb_.tok = (int32_t*) a((size_t) P * 4), eb_.dst = (int32_t*) a((size_t) P * 4), eb_.exp = (int32_t*) a((size_t) P * 4);
     eb_.xq_h = w_->proj;
     eb_.blk = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
-    if (g.exl3) dq_ = (uint16_t*) a(trellis_bytes(g));
+    if (g.exl3 || m_.has_exl3_dense()) {
+        dq_bytes_ = trellis_bytes(g);
+        dq_ = (uint16_t*) a(dq_bytes_);
+        const size_t ab = exl3_act_bytes(g, rows_);
+        exl3_act_ = (uint16_t*) a(ab);
+        exl3_act_u16_ = ab / sizeof(uint16_t);
+    }
     up_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     dn_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     blas_ws_ = a(kBlasWorkspace);
@@ -238,6 +247,10 @@ void PromptPath::free_all() {
     stage_n_ = 0;
     *w_ = Work{};
     eb_ = ExpertBufs{};
+    dq_ = nullptr;
+    dq_bytes_ = 0;
+    exl3_act_ = nullptr;
+    exl3_act_u16_ = 0;
     pass_streams_.clear();
     pass_io_.clear();
     hold_ = false;
@@ -621,7 +634,36 @@ mx::Product PromptPath::one(const Mx8& m, const void* act, int rows) const {
     return p;
 }
 
+void PromptPath::mx8_exl3_buf(const Mx8& m, const uint16_t* x16, int rows, float* y, int64_t ld_y,
+                              uint16_t* dq_buf, size_t dq_bytes, cudaStream_t st) {
+    int64_t col_off = 0;
+    const int64_t chunk_out = std::max<int64_t>(
+        128, ((int64_t) (dq_bytes / ((size_t) m.K * sizeof(uint16_t))) / 128) * 128);
+    for (int si = 0; si < m.exl3_n; ++si) {
+        const auto& sl = m.exl3[si];
+        const int k2 = cpu::exl3_k2(sl.type);
+        for (int64_t r0 = 0; r0 < sl.n_out; r0 += chunk_out) {
+            const int64_t sub = std::min<int64_t>(chunk_out, sl.n_out - r0);
+            const auto* tr = static_cast<const uint8_t*>(sl.trellis) + (size_t) r0 * (size_t) m.K * (size_t) k2 / 16;
+            const auto* svh = static_cast<const uint16_t*>(sl.svh) + r0;
+            bk::exl3_dequant_slice_f16(sl.type, m.K, sub, tr, sl.suh, svh, dq_buf, st);
+            gemm_xf16(dq_buf, sub, m.K, x16, rows, y + col_off + r0, ld_y, false, st);
+        }
+        col_off += sl.n_out;
+    }
+}
+
 void PromptPath::mx8(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st) {
+    if (m.is_exl3()) {
+        if (!x) throw std::runtime_error("mistral5 prompt exl3_dense: null activation");
+        const int strip = std::max(1, (int) (exl3_act_u16_ / (size_t) m.K));
+        for (int r0 = 0; r0 < rows; r0 += strip) {
+            const int sr = std::min(strip, rows - r0);
+            bk::exl3_f32_to_f16(x + (size_t) r0 * m.K, exl3_act_, (int64_t) sr * m.K, st);
+            mx8_exl3_buf(m, exl3_act_, sr, y + (size_t) r0 * m.rows, m.rows, dq_, dq_bytes_, st);
+        }
+        return;
+    }
     void* planes = y == w_->upd ? out_act_ : act_;
     if (x) mx::quantize_tokens(x, rows, m.K, m.K, planes, st);
     mx8_planes(m, planes, rows, y, st);
@@ -629,6 +671,13 @@ void PromptPath::mx8(const Mx8& m, const float* x, int rows, float* y, cudaStrea
 
 void PromptPath::gdp_input(const GdpWeights& g, const uint16_t* xa, int rows, float* proj, float* ab, int64_t ld,
                            cudaStream_t st) {
+    if (g.in.is_exl3()) {
+        const float* xf = reinterpret_cast<const float*>(xa);
+        mx8(g.in, xf, rows, proj, st);
+        bk::f32_to_bf16_bulk(xf, exl3_act_, (int64_t) rows * g.ab.K, st);
+        gemm_xb(g.ab.w, g.ab.rows, g.ab.K, exl3_act_, rows, ab, ld, false, st);
+        return;
+    }
     // The decay records can reuse the MXFP8 planes once the input projection has read them.
     mx8_planes(g.in, xa + rows * g.in.K, rows, proj, st);
     gemm_xb(g.ab.w, g.ab.rows, g.ab.K, xa, rows, ab, ld, false, st);
@@ -643,16 +692,62 @@ void PromptPath::mx8_planes(const Mx8& m, const void* planes, int rows, float* y
 }
 
 void PromptPath::mlp(const Mx8& up, const Mx8& down, int rows, float* y, cudaStream_t st) {
-    plan_rows(rows, st);
-    mx::Product u = one(up, input_planes(), rows);
-    u.relu2_act = eb_.xq_h;   // H [rows][up.rows] in MXFP8 planes straight from the product
-    u.relu2_rows = rows;
-    u.relu2_cap = m_.geo().clamp;
-    mx::run(u, st);
-    mx::Product d = one(down, eb_.xq_h, rows);
-    d.dst = y;
-    d.ld_dst = down.rows;
-    mx::run(d, st);
+    if (!up.is_exl3() && !down.is_exl3()) {
+        plan_rows(rows, st);
+        mx::Product u = one(up, input_planes(), rows);
+        u.relu2_act = eb_.xq_h;   // H [rows][up.rows] in MXFP8 planes straight from the product
+        u.relu2_rows = rows;
+        u.relu2_cap = m_.geo().clamp;
+        mx::run(u, st);
+        mx::Product d = one(down, eb_.xq_h, rows);
+        d.dst = y;
+        d.ld_dst = down.rows;
+        mx::run(d, st);
+        return;
+    }
+    const size_t half_bytes = dq_bytes_ / 2;
+    const int strip = std::max(1, (int) (half_bytes / ((size_t) up.rows * sizeof(float))));
+    float* h_f32 = reinterpret_cast<float*>(dq_) + (half_bytes / sizeof(float));
+    for (int r0 = 0; r0 < rows; r0 += strip) {
+        const int sr = std::min(strip, rows - r0);
+        if (up.is_exl3()) {
+            bk::exl3_f32_to_f16(w_->xf + (size_t) r0 * up.K, exl3_act_, (int64_t) sr * up.K, st);
+            mx8_exl3_buf(up, exl3_act_, sr, h_f32, up.rows, dq_, half_bytes, st);
+        } else {
+            plan_rows(sr, st);
+            mx::quantize_tokens(w_->xf + (size_t) r0 * up.K, sr, up.K, up.K, eb_.xq_h, st);
+            mx::Product u = one(up, eb_.xq_h, sr);
+            u.dst = h_f32;
+            u.ld_dst = up.rows;
+            mx::run(u, st);
+        }
+        relu2(h_f32, h_f32, (int64_t) sr * up.rows, m_.geo().clamp, st);
+        float* y_dst = y + (size_t) r0 * down.rows;
+        if (down.is_exl3()) {
+            bk::exl3_f32_to_f16(h_f32, dq_, (int64_t) sr * down.K, st);
+            const size_t h16_u16 = ((size_t) sr * (size_t) down.K + 127) & ~size_t(127);
+            mx8_exl3_buf(down, dq_, sr, y_dst, down.rows, dq_ + h16_u16, dq_bytes_ - h16_u16 * 2, st);
+        } else {
+            plan_rows(sr, st);
+            mx::quantize_tokens(h_f32, sr, down.K, down.K, eb_.xq_h, st);
+            mx::Product d = one(down, eb_.xq_h, sr);
+            d.dst = y_dst;
+            d.ld_dst = down.rows;
+            mx::run(d, st);
+        }
+    }
+}
+
+void PromptPath::gemm_xf16(const uint16_t* w, int64_t n_out, int64_t K, const uint16_t* x, int rows, float* y, int64_t ld_y,
+                          bool accumulate, cudaStream_t st) {
+    const cublasHandle_t h = (cublasHandle_t) blas_;
+    cublasSetStream(h, st);
+    cublasSetWorkspace(h, blas_ws_, kBlasWorkspace);
+    const float one = 1.0f, beta = accumulate ? 1.0f : 0.0f;
+    const cublasStatus_t e = cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, (int) n_out, rows, (int) K, &one, w, CUDA_R_16F, (int) K,
+                                          x, CUDA_R_16F, (int) K, &beta, y, CUDA_R_32F, (int) ld_y, CUBLAS_COMPUTE_32F,
+                                          CUBLAS_GEMM_DEFAULT);
+    if (e != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("mistral5 prompt exl3: cuBLAS status " + std::to_string((int) e));
 }
 
 void PromptPath::bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y,

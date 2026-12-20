@@ -151,7 +151,14 @@ void Mistral5Model::draft_ctx(const int32_t* prompt, int64_t n, int32_t pick, vo
     // staged in page-locked memory at the rows' own offset, so the copy never holds the host back
     std::copy(ids.begin(), ids.end(), dctx_host_ + (at - dbase_));
     cudaMemcpyAsync(dctx_ids_ + (at - dbase_), dctx_host_ + (at - dbase_), (size_t) k * 4, cudaMemcpyHostToDevice, s);
-    kernels::gather_rows(head_.w, rb, dctx_ids_ + (at - dbase_), k, const_cast<uint8_t*>(dhead_.w) + at * rb, s);
+    if (head_.is_exl3()) {
+        const auto& sl = head_.exl3[0];
+        kernels::exl3_dequant_rows_to_mx8(sl.type, sl.trellis, sl.suh, sl.svh, head_.K, head_.rows,
+                                          dctx_ids_ + (at - dbase_), k, const_cast<uint8_t*>(dhead_.w) + at * rb,
+                                          nullptr, 0, s);
+    } else {
+        kernels::gather_rows(head_.w, rb, dctx_ids_ + (at - dbase_), k, const_cast<uint8_t*>(dhead_.w) + at * rb, s);
+    }
     basalt::kernels::mx_screen_pack_rows(dhead_.w, (int) head_.K, dhead_.rows, at, k, head_screen_, s);
     cudaMemcpyAsync(dmap_ + at, dctx_ids_ + (at - dbase_), (size_t) k * 4, cudaMemcpyDeviceToDevice, s);
 }
@@ -189,9 +196,80 @@ float* Mistral5Model::small(const std::string& name, uint64_t floats, core::Load
 
 bool Mistral5Model::mx8(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mx8& m,
                         std::string& err) {
+    const auto load_exl3_slice = [&](const TensorRef* st, int64_t s_rows, kernels::Exl3DenseSlice& sl) -> bool {
+        if (!st || !kernels::cpu::exl3_supported(st->type) || st->shape.size() != 2 ||
+            (int64_t) st->shape[0] != K || (int64_t) st->shape[1] != s_rows || K % 128 || s_rows % 128) {
+            err = (st ? st->name : name) + " has invalid EXL3 geometry";
+            return false;
+        }
+        const size_t tbytes = kernels::cpu::exl3_matrix_bytes(st->type, K, s_rows);
+        const uint64_t need = (uint64_t) tbytes + 2ull * (uint64_t) (K + s_rows);
+        if (st->bytes != need) {
+            err = st->name + " size mismatch for EXL3 slice";
+            return false;
+        }
+        void* p = device_buf(st->bytes);
+        if (!p) {
+            err = "out of device memory loading " + st->name;
+            return false;
+        }
+        core::LoadItem it;
+        it.file = file;
+        it.off = st->offset;
+        it.bytes = st->bytes;
+        it.dev = p;
+        it.device = device_;
+        reads.add(it);
+        const auto* b = static_cast<const uint8_t*>(p);
+        sl.trellis = b;
+        sl.suh = b + tbytes;
+        sl.svh = b + tbytes + 2ull * (size_t) K;
+        sl.type = st->type;
+        sl.n_out = (int) s_rows;
+        weight_bytes_ += st->bytes;
+        return true;
+    };
+
     const TensorRef* t = pack_.find(name);
-    if (!t || t->type != kTypeMxfp8 || K % 128 || rows % 16 || t->bytes != mx8_bytes(rows, K)) {
-        err = name + (t ? " is not MXFP8 [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
+    if (!t) {
+        if (pack_.find(name + ".0")) {
+            m = {};
+            m.rows = rows;
+            m.K = K;
+            int64_t sum_rows = 0;
+            for (int si = 0; si < 4; ++si) {
+                const TensorRef* st = pack_.find(name + "." + std::to_string(si));
+                if (!st) break;
+                if (st->shape.size() != 2) {
+                    err = st->name + " has invalid EXL3 shape";
+                    return false;
+                }
+                const int64_t sr = (int64_t) st->shape[1];
+                if (!load_exl3_slice(st, sr, m.exl3[si])) return false;
+                sum_rows += sr;
+                m.exl3_n = si + 1;
+            }
+            if (m.exl3_n == 0 || sum_rows != rows || pack_.find(name + "." + std::to_string(m.exl3_n))) {
+                err = name + " slice rows (" + std::to_string(sum_rows) + ") != " + std::to_string(rows);
+                return false;
+            }
+            has_exl3_dense_ = true;
+            return true;
+        }
+        err = name + " is missing";
+        return false;
+    }
+    if (kernels::cpu::exl3_supported(t->type)) {
+        m = {};
+        m.rows = rows;
+        m.K = K;
+        m.exl3_n = 1;
+        if (!load_exl3_slice(t, rows, m.exl3[0])) return false;
+        has_exl3_dense_ = true;
+        return true;
+    }
+    if (t->type != kTypeMxfp8 || K % 128 || rows % 16 || t->bytes != mx8_bytes(rows, K)) {
+        err = name + " is not MXFP8 [" + std::to_string(rows) + "][" + std::to_string(K) + "]";
         return false;
     }
     void* p = device_buf(t->bytes);
@@ -434,15 +512,17 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
             !moe(b, g.n_moe, reads, file, m.moe, err))
             return fail(err);
         mtp_ = true;
-        drafts_ = std::min({req.spec - 1, g.mtp_depth, kMaxDrafts});
+        drafts_ = std::min(req.spec - 1, kMaxDrafts);
         if (!draft_vocab(err)) return fail(err);
         // the drafts pick from the draft head through a 2-bit copy of its rows: the rows near the copy's best scored exactly
-        const int64_t dv = dmap_ ? dhead_.rows : V;
-        if (!basalt::kernels::mx_screen_supported((int) E) ||
-            !(head_screen_ = (uint8_t*) device_buf(basalt::kernels::mx_screen_bytes((int) E, dv))))
-            return fail("the draft head's 2-bit copy: " + std::to_string(basalt::kernels::mx_screen_bytes((int) E, dv) >> 20) + " MiB");
-        basalt::log::info("basalt mistral5", "draft head: a 2-bit copy of its %lld rows, %.0f MiB", (long long) dv,
-                          (double) basalt::kernels::mx_screen_bytes((int) E, dv) / (1 << 20));
+        if (!draft_head().is_exl3()) {
+            const int64_t dv = dmap_ ? dhead_.rows : V;
+            if (!basalt::kernels::mx_screen_supported((int) E) ||
+                !(head_screen_ = (uint8_t*) device_buf(basalt::kernels::mx_screen_bytes((int) E, dv))))
+                return fail("the draft head's 2-bit copy: " + std::to_string(basalt::kernels::mx_screen_bytes((int) E, dv) >> 20) + " MiB");
+            basalt::log::info("basalt mistral5", "draft head: a 2-bit copy of its %lld rows, %.0f MiB", (long long) dv,
+                              (double) basalt::kernels::mx_screen_bytes((int) E, dv) / (1 << 20));
+        }
     }
     // [vision] the encoder's weights in page-locked RAM; an encode borrows its buffers from the expert tier's slots
     if (req.vision) {
@@ -622,8 +702,22 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
     }
     (void) req;
     if (dmap_) {   // the head's rows are on the card now
-        kernels::gather_rows(head_.w, (int64_t) mx8_bytes(1, head_.K), dmap_, dhead_.rows, const_cast<uint8_t*>(dhead_.w), nullptr);
-        if (cudaDeviceSynchronize() != cudaSuccess) return {model::Status::Error, "mistral5: the draft head's rows did not copy"};
+        if (head_.is_exl3()) {
+            const auto& sl = head_.exl3[0];
+            uint16_t* tmp = nullptr;
+            if (cudaMalloc(&tmp, 4096ull * (size_t) head_.K * 2) != cudaSuccess) {
+                cudaGetLastError();
+                tmp = nullptr;
+            }
+            kernels::exl3_dequant_rows_to_mx8(sl.type, sl.trellis, sl.suh, sl.svh, head_.K, head_.rows, dmap_,
+                                              dhead_.rows, const_cast<uint8_t*>(dhead_.w), tmp, tmp ? 4096 : 0, nullptr);
+            const cudaError_t sync = cudaDeviceSynchronize();
+            if (tmp) cudaFree(tmp);
+            if (sync != cudaSuccess) return {model::Status::Error, "mistral5: the draft head's rows did not copy"};
+        } else {
+            kernels::gather_rows(head_.w, (int64_t) mx8_bytes(1, head_.K), dmap_, dhead_.rows, const_cast<uint8_t*>(dhead_.w), nullptr);
+            if (cudaDeviceSynchronize() != cudaSuccess) return {model::Status::Error, "mistral5: the draft head's rows did not copy"};
+        }
     }
     if (head_screen_) {   // the draft head is on the card now
         basalt::kernels::mx_screen_pack(draft_head().w, (int) pack_.geo.n_embd, draft_head().rows, head_screen_, nullptr);

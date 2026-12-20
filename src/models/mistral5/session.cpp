@@ -8,6 +8,7 @@
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/expert_plan.hpp"
+#include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "models/mistral5/experts.hpp"
@@ -115,6 +116,10 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
         }
         w.ex_scr = a(bytes);
     }
+    if (!chunk)
+        w.exl3_dense_scr = a(bk::exl3_dense_scratch_bytes(
+            wide, std::max<int64_t>({(int64_t) g.n_vocab, g.gdp.conv_cols() + g.gdp.out_cols(), g.n_ff}),
+            std::min<int>(R, 8), 4));
     w.ex_rows = share ? scratch : f(pairs);
     // a window's passes are its rows; a prompt slice's as many rows as 64 MiB of scores hold (up to 1,024)
     w.score_cap = std::max<int64_t>((int64_t) std::min(R, kRows) * context, chunk ? (int64_t) 1 << 24 : 0);

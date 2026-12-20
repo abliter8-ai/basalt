@@ -90,8 +90,8 @@ public:
         }
         if (!o.ablate.empty() && o.ablate_mode.empty()) o.ablate_mode = o.serve ? "request" : "all";
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt mistral5")) return code;
-        // the MTP block drafts its depth of tokens after the anchor unless --spec caps it
-        if (!o.spec_given) o.spec = 4;
+        // the MTP block drafts up to 5 tokens after the anchor unless --spec changes it
+        if (!o.spec_given) o.spec = 6;
         return std::nullopt;
     }
     // </s> ends a reply, [INST] opens a user turn, runs of [IMG] hold a picture's rows.

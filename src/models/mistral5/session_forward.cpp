@@ -105,6 +105,11 @@ void Session::mx8(Work& w, const Mx8& m, const float* x, int rows, float* y) {
         prompt_->mx8(m, x, rows, y, stream_);
         return;
     }
+    if (m.is_exl3()) {
+        if (!x) throw std::runtime_error("mistral5 exl3_dense: null activation");
+        bk::exl3_dense_gemv((int) m.K, m.exl3_n, m.exl3, x, y, (int) m.rows, rows, w.exl3_dense_scr, stream_);
+        return;
+    }
     if (x) bk::native_quantize_q8_1(x, w.xq, (int) m.K, rows, stream_);
     bk::native_mxfp8_mmvq(m.w, w.xq, y, (int) m.K, (int) m.rows, rows, stream_);
 }
@@ -131,7 +136,7 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
     if (prompt_rows(rows)) {
         prompt_->gdp_input(b.gdp, reinterpret_cast<const uint16_t*>(w.xa), rows, w.proj, ab, lab, stream_);
     } else {
-        mx8(w, b.gdp.in, xq ? nullptr : w.xa, rows, w.proj);
+        mx8(w, b.gdp.in, xq && !b.gdp.in.is_exl3() ? nullptr : w.xa, rows, w.proj);
         bf16(b.gdp.ab.w, abw, E, w.xa, rows, ab, lab);
     }
     float* st = gs_ + (size_t) b.state * sf;
@@ -157,9 +162,11 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
         gdp_scan_prompt(w.proj, P, ab, lab, st, st, rows, s, w.go, stream_);
     }
     const bool chunk = prompt_rows(rows);
-    gdp_gate_norm(w.go, w.proj + cc, P, b.gdp.norm, g_.rms_eps, rows, s, nullptr,
-                  chunk ? prompt_->input_planes() : w.xq, chunk ? GdpCodes::MXFP8 : GdpCodes::Q8_1, stream_);
-    mx8(w, b.gdp.out, nullptr, rows, w.upd);
+    const bool out_exl3 = b.gdp.out.is_exl3();
+    gdp_gate_norm(w.go, w.proj + cc, P, b.gdp.norm, g_.rms_eps, rows, s, out_exl3 ? w.go : nullptr,
+                  out_exl3 ? nullptr : (chunk ? prompt_->input_planes() : w.xq),
+                  chunk ? GdpCodes::MXFP8 : GdpCodes::Q8_1, stream_);
+    mx8(w, b.gdp.out, out_exl3 ? w.go : nullptr, rows, w.upd);
 }
 
 const SdsaCache& Session::seg_cache(const Seg& sg, int state) const {
@@ -174,7 +181,7 @@ void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const
     const int E = g_.n_embd;
     const int64_t qd = (int64_t) g_.n_head * g_.head_dim, ld = s.qkv.rows, kwr = s.idx_kw.rows;
     const int H = keys_only ? 0 : g_.idx_heads;
-    mx8(w, s.qkv, xq ? nullptr : x, rows, w.proj);
+    mx8(w, s.qkv, xq && !s.qkv.is_exl3() ? nullptr : x, rows, w.proj);
     bf16(s.idx_kw.w, kwr, E, x, rows, w.kw, kwr);
     if (!keys_only) {
         bk::layernorm_rows(x, s.q_norm, s.q_norm_b, rows, E, g_.idx_eps, w.xln, stream_);
@@ -200,11 +207,12 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
     const int64_t qd = (int64_t) g_.n_head * g_.head_dim, ld = s.qkv.rows;
     const int H = g_.idx_heads;
     const float scale = 1.0f / std::sqrt((float) g_.head_dim);
-    const bool use_q8 = !prompt_rows(rows);
+    const bool chunk = prompt_rows(rows);
+    const bool use_q8 = !chunk && !s.out.is_exl3();
     const size_t q8_row_bytes = (size_t) g_.n_head * (size_t) (g_.head_dim / 32) * 36;
     const auto attend = [&](const SdsaCache& sc, int row0, int nrows, int64_t kb) {
         const int limit = (int) std::max<int64_t>(1, std::min<int64_t>(w.pass, w.score_cap / std::max<int64_t>(kb, 1)));
-        const int pass = !use_q8 && nrows > limit ? sdsa_pass_rows(limit, stream_) : limit;
+        const int pass = chunk && nrows > limit ? sdsa_pass_rows(limit, stream_) : limit;
         for (int r0 = row0; r0 < row0 + nrows; r0 += pass) {   // the scores' scratch holds a pass
             const int n = std::min(pass, row0 + nrows - r0);
             idx_scores(w.qf + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, n, H, g_.top_k, sc, kb, w.scores,
@@ -213,6 +221,9 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
             if (use_q8)
                 sdsa_attend_q8_1(w.proj + (size_t) r0 * ld, ld, pos + r0, w.sel, n, g_.n_head, g_.top_k, scale, sc, kb,
                                  w.attn_scr, static_cast<uint8_t*>(w.xq) + (size_t) r0 * q8_row_bytes, stream_);
+            else if (!chunk)
+                sdsa_attend(w.proj + (size_t) r0 * ld, ld, pos + r0, w.sel, n, g_.n_head, g_.top_k, scale, sc, kb,
+                            w.attn_scr, w.att + (size_t) r0 * qd, stream_);
             else   // a prompt chunk: a block per row, no chunk scratch
                 sdsa_attend_rows(w.proj + (size_t) r0 * ld, ld, pos + r0, w.sel, n, g_.n_head, g_.top_k, scale, sc,
                                  w.att + (size_t) r0 * qd, stream_);
@@ -233,8 +244,12 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
             most = std::max(most, sg.keys);
         }
         const SdsaCache& c0 = seg_cache(segs_[0], state);
-        sdsa_attend_q8_1(w.proj, ld, pos, w.sel, rows, g_.n_head, g_.top_k, scale, c0, most, w.attn_scr, w.xq, stream_,
-                         m_.batch().row_kv + (size_t) (state == kMtpState ? g_.sdsa_layers() : state) * kBatchCap);
+        if (use_q8)
+            sdsa_attend_q8_1(w.proj, ld, pos, w.sel, rows, g_.n_head, g_.top_k, scale, c0, most, w.attn_scr, w.xq, stream_,
+                             m_.batch().row_kv + (size_t) (state == kMtpState ? g_.sdsa_layers() : state) * kBatchCap);
+        else
+            sdsa_attend(w.proj, ld, pos, w.sel, rows, g_.n_head, g_.top_k, scale, c0, most, w.attn_scr, w.att, stream_,
+                        m_.batch().row_kv + (size_t) (state == kMtpState ? g_.sdsa_layers() : state) * kBatchCap);
     }
     mx8(w, s.out, use_q8 ? nullptr : w.att, rows, out);
 }
@@ -264,9 +279,15 @@ void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows,
 // `warm`: the next block's first matrix, pulled into L2 while the merge waits on the host.
 void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out, const Mx8* warm) {
     const int E = g_.n_embd, LT = g_.n_latent, k = g_.n_used;
-    if (!prompt_rows(rows) && ring && m_.experts()->off_card())
-        m_.experts()->merge(mw.layer, rows, w.ex_rows, stream_, warm ? warm->w : nullptr,
-                            warm ? (size_t) warm->rows * (size_t) (warm->K / 128) * 132 : 0);
+    if (!prompt_rows(rows) && ring && m_.experts()->off_card()) {
+        const void* warm_p = warm ? (warm->is_exl3() ? warm->exl3[0].trellis : warm->w) : nullptr;
+        const size_t warm_bytes = !warm_p ? 0
+            : (warm->is_exl3()
+                   ? (size_t) warm->K * (size_t) std::min<int64_t>(warm->rows, warm->exl3[0].n_out) *
+                         (size_t) (warm->exl3[0].type - 160) / 16
+                   : (size_t) warm->rows * (size_t) (warm->K / 128) * 132);
+        m_.experts()->merge(mw.layer, rows, w.ex_rows, stream_, warm_p, warm_bytes);
+    }
     else if (!prompt_rows(rows) && m_.experts()->off_card() && m_.experts()->peer())
         m_.experts()->merge_peer(mw.layer, rows, w.ids, w.ex_rows, stream_);
     latent_combine(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, w.latn, stream_);
@@ -322,9 +343,10 @@ void Session::glu(Work& w, float* h, int64_t n) {
 }
 
 void Session::window_mlp(Work& w, const Mx8& up, const Mx8& down, int rows, bool xq) {
-    mx8(w, up, xq ? nullptr : w.xf, rows, w.ffh);
-    glu(w, w.ffh, (int64_t) rows * up.rows);
-    mx8(w, down, nullptr, rows, w.upd);
+    mx8(w, up, xq && !up.is_exl3() ? nullptr : w.xf, rows, w.ffh);
+    if (down.is_exl3()) relu2(w.ffh, w.ffh, (int64_t) rows * up.rows, g_.clamp, stream_);
+    else glu(w, w.ffh, (int64_t) rows * up.rows);
+    mx8(w, down, down.is_exl3() ? w.ffh : nullptr, rows, w.upd);
 }
 
 // The blocks and the head over `rows` rows (tokens and positions staged, the streams embedded): every row's final normed
@@ -355,8 +377,11 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
     // Both dense and shared MLPs consume the read in its product's activation format.
     const auto ffn = [&](const BlockWeights& b, const Mx8& up, const Mx8& down) {
         if (xq) {
-            step({b.ffn.read, b.ffn_norm, w.xf, xq}, {}, 1);
+            step({b.ffn.read, b.ffn_norm, w.xf, up.is_exl3() ? nullptr : xq}, {}, 1);
             window_mlp(w, up, down, rows, true);
+        } else if (up.is_exl3()) {
+            step({b.ffn.read, b.ffn_norm, w.xf, nullptr}, {}, 1);
+            prompt_->mlp(up, down, rows, w.upd, stream_);
         } else {
             step({b.ffn.read, b.ffn_norm, nullptr, nullptr, prompt_->input_planes()}, {}, 1);
             prompt_->mlp(up, down, rows, w.upd, stream_);
@@ -386,11 +411,15 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         };
         StreamRead attn{b.attn.read, b.attn_norm, w.xa, xq};
         if (!fork && b.b.kind == Kind::Gdp) {
-            // Both projections read after the routed branch has used the prompt's own input planes.
-            // The BF16 rows and the MXFP8 planes (33 bytes per 32 values) fit in the FP32 rows.
-            attn.out = nullptr;
-            attn.out_bf16 = reinterpret_cast<uint16_t*>(w.xa);
-            attn.out_mx = attn.out_bf16 + (size_t) rows * E;
+            if (b.gdp.in.is_exl3()) {
+                attn.out_q = nullptr;
+            } else {
+                // Both projections read after the routed branch has used the prompt's own input planes.
+                // The BF16 rows and the MXFP8 planes (33 bytes per 32 values) fit in the FP32 rows.
+                attn.out = nullptr;
+                attn.out_bf16 = reinterpret_cast<uint16_t*>(w.xa);
+                attn.out_mx = attn.out_bf16 + (size_t) rows * E;
+            }
         }
         if (b.moe.layer >= 0) {
             step({b.moe.read, b.moe.norm, w.xr, nullptr}, attn, 2);

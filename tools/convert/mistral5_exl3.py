@@ -1,6 +1,8 @@
 """NemoChonk EXL3 input adapter for the Mistral 5 pack writer."""
 from collections import Counter
 import json
+import mmap
+import os
 from pathlib import Path
 import re
 
@@ -157,7 +159,7 @@ class Checkpoint(M.Checkpoint):
                     self.t[k] = (path, off + a, v["dtype"], v["shape"], b - a)
         E.Exl3Checkpoint._check_extents(self)
         E.Exl3Checkpoint._check_markers(self)
-        self.params["mtp"] = {"n_layers": 1, "depth": 3} if any(
+        self.params["mtp"] = {"n_layers": 1, "depth": 5} if any(
             "mtp.layers.0." in k or "mtp_layers.0." in k for k in self.t) else {}
         g = M.Geometry(self.params)
         compact = any(".mixer." in k for k in self.t)
@@ -222,10 +224,33 @@ class Checkpoint(M.Checkpoint):
 
 
 class Plan(M.Plan):
+    _USE_EXL3_DENSE = os.environ.get("BASALT_EXL3_DENSE", "1") != "0"
+
     def mx(self, name, srcs, rows, cols, own=False):
+        if self._USE_EXL3_DENSE and len(srcs) <= 4 and cols % 128 == 0 and all(r % 128 == 0 for r in rows):
+            specs = [self.ck.need(s, "BF16", [r, cols]) if s.endswith(".weight") and (s[:-7] + ".trellis") in self.ck.t else None
+                     for s, r in zip(srcs, rows)]
+            if all(sp is not None and len(sp) == 3 for sp in specs):
+                rates = [X.k2_of_words(sp[0][3][2]) for sp in specs]
+                if all(k2 <= 14 for k2 in rates):
+                    if len(srcs) == 1:
+                        r, k2 = rows[0], rates[0]
+                        self.add(name, f"EXL3_K{k2}", [r, cols], ("exl3_dense", specs[0], r, cols), f"exl3_k{k2}")
+                    else:
+                        for idx, (sp, r, k2) in enumerate(zip(specs, rows, rates)):
+                            self.add(f"{name}.{idx}", f"EXL3_K{k2}", [r, cols],
+                                     ("exl3_dense", sp, r, cols), f"exl3_k{k2}")
+                    return
         super().mx(name, srcs, rows, cols, own=True)
 
     def mx_jobs(self, spec):
+        if spec[0] == "exl3_dense":
+            _, (t_spec, suh_spec, svh_spec), _, _ = spec
+            ot_total = t_spec[3][1]
+            for ot0 in range(0, ot_total, 1024):
+                yield "exl3_strip", t_spec, ot0, min(ot_total, ot0 + 1024)
+            yield "exl3_vecs", suh_spec, svh_spec
+            return
         _, srcs, rows, _, _ = spec
         for s, n in zip(srcs, rows):
             for i in range(0, n, 256):
@@ -243,6 +268,21 @@ class Plan(M.Plan):
 def job(args):
     if args[0] == "experts":
         return M._job(args)
+    if args[0] == "exl3_strip":
+        _, t_spec, ot0, ot1 = args
+        path, off, _, shape, _ = t_spec
+        it, ot, words = shape
+        if ot0 == 0 and ot1 == ot:
+            return np.ascontiguousarray(array(t_spec, "<u2").transpose(1, 0, 2)).tobytes()
+        with open(path, "rb") as f:
+            with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+                arr = np.frombuffer(mm, dtype="<u2", count=it * ot * words, offset=off).reshape(it, ot, words)
+                out = np.ascontiguousarray(arr[:, ot0:ot1, :].transpose(1, 0, 2)).tobytes()
+                del arr
+        return out
+    if args[0] == "exl3_vecs":
+        _, suh_spec, svh_spec = args
+        return finite(array(suh_spec, "<f2")).tobytes() + finite(array(svh_spec, "<f2")).tobytes()
     if args[0] == "dense":
         return M.mxfp8_scaled(dense(*args[1:]), None)
     tiles, vectors = [], []

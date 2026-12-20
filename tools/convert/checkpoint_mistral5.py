@@ -46,6 +46,8 @@ from model_file import TENSOR_ALIGN, Stream  # noqa: E402
 ARCH = "mistral5"
 MXFP4, MXFP8 = 39, 46
 TYPE_ID = {"F32": 0, "BF16": 30, "MXFP4": 39, "MXFP8": 46}
+for _k2 in (*range(2, 17, 2), 3, 5, 7):
+    TYPE_ID[f"EXL3_K{_k2}"] = 160 + _k2
 EXPERTS_PER_JOB = 16
 ROWS_PER_JOB = 2048
 N_SPECIAL = 1000
@@ -362,6 +364,10 @@ class Plan:
     # ---- bytes
     @staticmethod
     def type_bytes(type_name, shape):
+        if type_name.startswith("EXL3_K"):
+            k2 = int(type_name[6:])
+            r, c = shape
+            return (r * c * k2) // 16 + 2 * (r + c)
         n = int(np.prod(shape))
         return {"F32": 4 * n, "BF16": 2 * n, "MXFP8": n // 128 * 132}[type_name]
 
@@ -612,7 +618,7 @@ def build(a, Job, fingerprint, die) -> None:
         if base:
             kv = ck.kv
             kv[ARCH + ".nextn_predict_layers"] = int(bool(g.mtp))
-            kv[ARCH + ".nextn_depth"] = 3 if g.mtp else 0
+            kv[ARCH + ".nextn_depth"] = 5 if g.mtp else 0
         else:
             kv = model_kv(ck, g, name, vision)
     except S.ConvertError as e:
