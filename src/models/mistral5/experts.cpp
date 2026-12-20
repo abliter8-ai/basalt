@@ -154,25 +154,12 @@ struct TierExperts::Impl {
             quant[(size_t) r] = 1;
         }
         if (nj > 0) {
-            if (exl3) {
-                const cpu::Exl3Isa isa = cpu::exl3_isa();
-                for (int j = 0; j < nj; ++j) {
-                    const cpu::NativeFmt& jf = *jobs[(size_t) j].fmt;
-                    const float* xp[cpu::kExl3MaxTokens];
-                    float* yp[cpu::kExl3MaxTokens];
-                    for (int t = 0; t < jobs[(size_t) j].nt; ++t) {
-                        xp[t] = (const float*) jobs[(size_t) j].nact[t];
-                        yp[t] = jobs[(size_t) j].out[t];
-                    }
-                    cpu::exl3_gateless_up_down(isa, jf.gu_type, jf.d_type, jobs[(size_t) j].blob, xp,
-                                               jobs[(size_t) j].nt, (int) jf.n_embd, (int) jf.n_ff, jf.relu2_cap, yp);
-                }
-            } else {
+            if (!exl3) {
                 for (int r = 0; r < rows; ++r)
                     if (quant[(size_t) r]) cpu::native_quant_act(f, x_m + (size_t) r * width, acts + (size_t) r * cpu::kNativeActBytes);
-                tier->pool()->start_split_multi_native(f, jobs.data(), nj);
-                tier->pool()->finish_split_multi_native();
             }
+            tier->pool()->start_split_multi_native(f, jobs.data(), nj);
+            tier->pool()->finish_split_multi_native();
         }
         std::string err;
         if (peer_on && !peer->finish(out_m, err)) fail("the second card: " + err);
