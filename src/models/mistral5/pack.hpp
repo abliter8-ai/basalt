@@ -21,6 +21,7 @@ struct Block {
     int layer = 0;
     Kind kind = Kind::Gdp;
     int moe = -1;   ///< the MoE layer's index among the experts' layers (-1: none)
+    int logical_block = -1; ///< mixer and its following FFN share this residual block
 };
 
 struct Geometry {

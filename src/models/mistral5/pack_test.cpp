@@ -5,6 +5,16 @@
 using namespace basalt::models::mistral5;
 
 int main() {
+    // hybrid_layer_pattern from the Nano Preview params.json.
+    const std::string pattern = "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-";
+    std::vector<Block> blocks;
+    int moe = 0, writers = 0;
+    std::string error;
+    if (pattern.size() != 72 || !parse_pattern(pattern, blocks, moe, error) || moe != 28 ||
+        blocks.back().logical_block != 39) return 1;
+    for (const Block& b : blocks)
+        if (b.logical_block >= 8 && b.logical_block <= 35) writers += 1 + (b.moe >= 0 ? 2 : 0);
+    if (writers != 72) return 1;
     Pack p;
     p.geo.n_moe = 1;
     p.geo.n_expert = 2;

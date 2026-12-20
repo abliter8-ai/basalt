@@ -30,18 +30,22 @@ uint64_t expert_blob_bytes(int gu, int dt, int n_in, int n_out) {
 bool parse_pattern(const std::string& pattern, std::vector<Block>& blocks, int& n_moe, std::string& err) {
     blocks.clear();
     n_moe = 0;
+    int logical_block = 0;
     for (size_t i = 0; i < pattern.size(); ++i) {
         const char c = pattern[i];
         Block b;
         b.layer = (int) i;
         if (c == 'M' || c == '*') {
             b.kind = c == 'M' ? Kind::Gdp : Kind::Sdsa;
+            b.logical_block = logical_block++;
             if (i + 1 < pattern.size() && pattern[i + 1] == 'E') {
                 b.moe = n_moe++;
                 ++i;
             }
         } else if (c == '-') {
             b.kind = Kind::Mlp;
+            if (logical_block == 0) { err = "layer pattern: MLP before its mixer"; return false; }
+            b.logical_block = logical_block - 1;
         } else {
             err = std::string("layer pattern: sublayer ") + std::to_string(i) + " is '" + c + "' (M, *, - or E after a mixer)";
             return false;

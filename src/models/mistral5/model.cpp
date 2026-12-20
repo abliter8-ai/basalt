@@ -2,6 +2,8 @@
 // memory, the context sized from what they leave, then the routed experts to core::ExpertTier, which keeps on the card as
 // many as the rest of it holds and the others in RAM.
 #include "models/mistral5/model.hpp"
+#include "models/mistral5/ablate.hpp"
+#include "basalt/core/conversation_store.hpp"
 
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
@@ -349,10 +351,42 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
 
     const GdpShape& gs = g.gdp;
     int n_gdp = 0, n_sdsa = 0;
+    std::array<float*, 40> bases{};
+    std::array<int, 40> ranks{};
+    if (!req.ablate.empty()) {
+        if (E != 3072 || g.blocks.empty() || g.blocks.back().logical_block != 39)
+            return fail("--ablate requires the 40-block, 3072-wide Nano geometry");
+        try {
+            const auto edits = load_edits(req.ablate);
+            uint64_t hash = 1;
+            for (size_t i = 0; i < edits.size(); ++i) {
+                const auto& edit = edits[i];
+                ranks[i] = (int) edit.strengths.size();
+                if (!ranks[i]) continue;
+                const size_t bytes = edit.basis.size() * sizeof(float);
+                const size_t sb = edit.strengths.size() * sizeof(float);
+                hash = core::conversation_store_hash(&i, sizeof(i), hash);
+                hash = core::conversation_store_hash(edit.basis.data(), bytes, hash);
+                hash = core::conversation_store_hash(edit.strengths.data(), sb, hash);
+                bases[i] = static_cast<float*>(device_buf(bytes + sb));
+                if (!bases[i] || cudaMemcpy(bases[i], edit.basis.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess ||
+                    cudaMemcpy(bases[i] + edit.basis.size(), edit.strengths.data(), sb, cudaMemcpyHostToDevice) != cudaSuccess)
+                    return fail("--ablate: device upload failed");
+            }
+            desc_.residual_edit_hash = hash;
+        } catch (const std::exception& e) {
+            return fail(std::string("--ablate: ") + e.what());
+        }
+    }
     blocks_.assign(g.blocks.size(), BlockWeights{});
     for (size_t i = 0; i < g.blocks.size(); ++i) {
         BlockWeights& w = blocks_[i];
         w.b = g.blocks[i];
+        if (!req.ablate.empty()) {
+            w.rank = ranks[w.b.logical_block];
+            w.basis = bases[w.b.logical_block];
+            if (w.rank) w.strengths = w.basis + E * w.rank;
+        }
         const std::string b = "blk." + std::to_string(w.b.layer) + ".";
         auto S = [&](const std::string& n, uint64_t f) { return small(b + n, f, reads, file, err); };
         if (w.b.kind == Kind::Mlp) {

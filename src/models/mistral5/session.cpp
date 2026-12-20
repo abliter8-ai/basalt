@@ -1,5 +1,6 @@
 // src/models/mistral5/session.cpp - a Mistral 5 session's buffers, the settling of a window's kept rows, make_session and
 // session_bytes.
+#include <stdexcept>
 #include "models/mistral5/session_internal.hpp"
 
 #include "basalt/core/alloc_granule.hpp"
@@ -371,8 +372,22 @@ Session::~Session() {
 
 void* Session::alloc(size_t bytes, bool& ok) { return core::device_take(bufs_, bytes, ok); }
 
+void Session::set_control_vector(bool on) {
+    if (!edit_enabled_) return;
+    static const int32_t values[] = {0, 1};
+    if (cudaMemcpyAsync(edit_enabled_, &values[on || m_.flags().ablate_all], sizeof(int32_t),
+                        cudaMemcpyHostToDevice, stream_) != cudaSuccess)
+        throw std::runtime_error("mistral5: cannot switch residual edits");
+}
+
 bool Session::init(std::string& err) {
     stream_ = m_.stream();   // every session's: a slot's work never runs beside another's on the shared buffers
+    if (!m_.flags().ablate.empty()) {
+        bool ok = true;
+        edit_enabled_ = static_cast<int32_t*>(alloc(sizeof(int32_t), ok));
+        if (!ok) { err = "cannot allocate residual edit switch"; return false; }
+        set_control_vector(false);
+    }
     side_ = m_.side(), fork_ev_ = m_.fork_ev(), join_ev_ = m_.join_ev();
     for (cudaEvent_t& e : stage_ev_)
         if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) {

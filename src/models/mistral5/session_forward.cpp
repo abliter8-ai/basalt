@@ -343,10 +343,17 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
     void* xq = prompt_rows(rows) ? nullptr : w.xq;   // a window's, a batch window's too (w.xq holds its rows)
     const bool fork = !prompt_rows(rows);
     struct Write {
-        const float *u = nullptr, *u2 = nullptr, *write = nullptr, *retain = nullptr;
+        float *u = nullptr, *u2 = nullptr;
+        const float *write = nullptr, *retain = nullptr;
+        const BlockWeights* owner = nullptr;
     } pend;
     const auto step = [&](StreamRead a, StreamRead b, int n) {
         const StreamRead rd[2] = {a, b};
+        if (pend.owner && pend.owner->rank) {
+            const auto& edit = *pend.owner;
+            ablate_apply(pend.u, rows, E, edit.basis, edit.strengths, edit.rank, edit_enabled_, stream_);
+            if (pend.u2) ablate_apply(pend.u2, rows, E, edit.basis, edit.strengths, edit.rank, edit_enabled_, stream_);
+        }
         stream_step(w.streams, pend.u, pend.u2, pend.write, pend.retain, g_.max_forget, rd, n, eps, rows, E, stream_);
         pend = {};
     };
@@ -367,7 +374,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         const BlockWeights& b = blocks[bi];
         if (b.b.kind == Kind::Mlp) {
             ffn(b, b.up, b.down);
-            pend = {w.upd, nullptr, b.ffn.write, b.ffn.retain};
+            pend = {w.upd, nullptr, b.ffn.write, b.ffn.retain, &b};
             continue;
         }
         // After sparse attention the card's experts can finish before the shared MLP. Collect
@@ -417,7 +424,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         }
         if (b.b.kind == Kind::Gdp) gdp(w, b, rows, window, xq != nullptr);
         else sdsa(w, b.sdsa, caches_[(size_t) b.state], w.xa, rows, pos, keys, w.upd, xq != nullptr, b.state);
-        pend = {w.upd, nullptr, b.attn.write, b.attn.retain};
+        pend = {w.upd, nullptr, b.attn.write, b.attn.retain, &b};
         if (b.moe.layer < 0) continue;
         ffn(b, b.moe.sh_up, b.moe.sh_down);
         if (fork) {
@@ -425,7 +432,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             if (overlap) bk::pdl_state().plain = 1;   // the next residual reads both streams
             else finish();
         }
-        pend = {w.upd, w.routed, b.ffn.write, b.ffn.retain};
+        pend = {w.upd, w.routed, b.ffn.write, b.ffn.retain, &b};
     }
     if (only_block >= 0) {
         step({}, {}, 0);   // commit the pending residual before another chunk reuses the scratch

@@ -123,6 +123,7 @@ class Session final : public model::BatchSession {
 public:
     explicit Session(Mistral5Model& m) : m_(m), g_(m.geo()) {}
     ~Session() override;
+    void set_control_vector(bool on) override;
     bool init(std::string& err);
 
     // session_decode.cpp
@@ -262,6 +263,7 @@ private:
 
     Mistral5Model& m_;
     const Geometry& g_;
+    int32_t* edit_enabled_ = nullptr;
     cudaStream_t stream_ = nullptr;
     // a window's routed experts run beside the block's mixer and shared expert: forked to side_ after the block's
     // reads, joined before their merge

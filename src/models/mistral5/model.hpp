@@ -62,6 +62,9 @@ struct MoeWeights {
 };
 struct BlockWeights {
     Block b;
+    const float* basis = nullptr;
+    const float* strengths = nullptr;
+    int rank = 0;
     int state = -1;   ///< the DeltaProduct's state index, or the sparse attention's cache index
     const float *attn_norm = nullptr, *ffn_norm = nullptr;
     Ports attn, ffn;

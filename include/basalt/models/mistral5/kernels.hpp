@@ -49,6 +49,12 @@ struct StreamRead {
 void stream_step(float* streams, const float* update, const float* update2, const float* write, const float* retain,
                  float max_forget, const StreamRead* reads, int n_reads, float eps, int rows, int width, void* stream);
 
+/// Apply the rank-r abliteration edit to each row of y in place. `basis` is [rank][width],
+/// `strengths` is [rank], and `enabled` is a device int32 flag. The kernel returns without
+/// touching y when the flag is zero. Width is normally the Mistral 5 residual width (3072).
+void ablate_apply(float* y, int rows, int width, const float* basis, const float* strengths, int rank,
+                  const int32_t* enabled, void* stream);
+
 // ---- glue -------------------------------------------------------------------------------------------------------------
 
 /// y = relu(cap tanh(x / cap))^2 over n values (the squared ReLU of the dense MLP and the shared expert).
