@@ -5,6 +5,7 @@
 
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/pooled_kv.hpp"
+#include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/spec/draft_ctx.hpp"
@@ -93,6 +94,11 @@ public:
     int64_t context() const override { return ctx_; }
     model::PeerHooks* peer() const override;
 
+    struct Rates {
+        std::vector<basalt::kernels::Exl3RateBucket> up, down;
+        const int32_t* table = nullptr;   // device [n_groups | up indices | down indices | vec offsets | down offsets]
+    };
+    const Rates& rates(int l) const { return rates_[(size_t) l]; }
     const Pack& pack() const { return pack_; }
     const Geometry& geo() const { return pack_.geo; }
     const std::vector<BlockWeights>& blocks() const { return blocks_; }
@@ -187,6 +193,7 @@ private:
     int reserve_mib_ = 0;
     uint64_t prompt_reserve_bytes_ = 0;
     std::unique_ptr<core::ExpertTier> tier_;
+    std::vector<Rates> rates_;
     std::unique_ptr<TierExperts> experts_;
     float* tier_rows_ = nullptr;
     int stage_experts_ = 0;
