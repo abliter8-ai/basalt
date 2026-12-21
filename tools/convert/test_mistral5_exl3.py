@@ -196,3 +196,60 @@ def test_index_overlay_avoids_duplicate_and_ambiguous(tmp_path):
     assert "mtp_linear.weight" not in ck.t
     assert "mtp.fc.trellis" not in ck.t
     assert "mtp_linear.trellis" in ck.t
+
+
+def test_exl3_vision(tmp_path):
+    rng = np.random.default_rng(583)
+    ts, matrices = checkpoint(tmp_path)
+    p = json.loads((tmp_path / "config.json").read_text())["text_config"]
+    ve = p["vision_encoder"]
+    W, F, ps, m = ve["hidden_size"], ve["intermediate_size"], ve["patch_size"], ve["spatial_merge_size"]
+    text_cfg = {k: v for k, v in p.items() if k != "vision_encoder"}
+    vision_cfg = {k: v for k, v in ve.items() if k not in ("spatial_merge_size", "image_token_id", "image_break_token_id", "image_end_token_id", "max_image_size")}
+    vision_cfg["image_size"] = ve["max_image_size"]
+    (tmp_path / "config.json").write_text(json.dumps(dict(
+        model_type="nemochonk", text_config=text_cfg, vision_config=vision_cfg,
+        spatial_merge_size=ve["spatial_merge_size"], image_token_id=ve["image_token_id"],
+        image_break_token_id=ve["image_break_token_id"], image_end_token_id=ve["image_end_token_id"],
+        quantization_config=dict(quant_method="exl3"))))
+
+    def add6(stem, rows, cols):
+        t = rng.integers(65536, size=(cols // 16, rows // 16, 96), dtype="<u2")
+        u, v = (rng.normal(scale=0.05, size=n).astype("<f2") for n in (cols, rows))
+        matrices[stem] = (t, u, v)
+        for part, dt, data in zip(("trellis", "suh", "svh", "mul1"), ("I16", "F16", "F16", "I32"),
+                                  (t, u, v, np.array(X.MUL1_MULT, "<u4"))):
+            ts[stem + "." + part] = dt, data
+
+    patch = rng.normal(scale=0.05, size=(W, 3, ps, ps)).astype("<f2")
+    merger = rng.normal(scale=0.05, size=(W, W * m * m)).astype("<f2")
+    ts["model.vision_tower.patch_conv.weight"] = "F16", patch
+    ts["model.vision_tower.ln_pre.weight"] = "BF16", np.full((W,), 0x3F80, "<u2")
+    ts["model.multi_modal_projector.pre_mm_projector_norm.weight"] = "BF16", np.full((W,), 0x3F80, "<u2")
+    ts["model.multi_modal_projector.patch_merger.weight"] = "F16", merger
+    for l in range(ve["num_hidden_layers"]):
+        pfx = f"model.vision_tower.layers.{l}"
+        ts[f"{pfx}.attention_norm.weight"] = "BF16", np.full((W,), 0x3F80, "<u2")
+        ts[f"{pfx}.ffn_norm.weight"] = "BF16", np.full((W,), 0x3F80, "<u2")
+        for proj in ("q_proj", "k_proj", "v_proj", "o_proj"):
+            add6(f"{pfx}.attention.{proj}", W, W)
+        add6(f"{pfx}.feed_forward.w1", F, W)
+        add6(f"{pfx}.feed_forward.w3", F, W)
+        add6(f"{pfx}.feed_forward.w2", W, F)
+    add6("model.multi_modal_projector.w_in", p["dim"], W)
+    add6("model.multi_modal_projector.w_out", p["dim"], p["dim"])
+    fixture.write_safetensors(tmp_path / "model.safetensors", ts)
+
+    pack = convert(tmp_path)
+    meta = json.loads(pack.read("meta"))
+    kv, tens, gguf = meta["gguf_kv"], meta["tensors"], pack.read("gguf")
+    assert kv["mistral5.vision.block_count"] == ve["num_hidden_layers"]
+    assert kv["mistral5.vision.image_size"] == ve["max_image_size"]
+    assert tens["v.blk.0.attn_qkv"]["type"] == "BF16" and tens["v.blk.0.attn_qkv"]["how"] == "exl3_bf16"
+    assert tens["v.adapter_in"]["how"] == "exl3_bf16" and tens["v.patch_embd"]["how"] == "bf16"
+    pe = tens["v.patch_embd"]
+    assert gguf[pe["offset"]:pe["offset"] + pe["bytes"]] == A.bf16(patch.astype(np.float32))
+    qkv = tens["v.blk.0.attn_qkv"]
+    want_qkv = b"".join(A.bf16(X.weight(*matrices[f"model.vision_tower.layers.0.attention.{q}"]).T)
+                        for q in ("q_proj", "k_proj", "v_proj"))
+    assert gguf[qkv["offset"]:qkv["offset"] + qkv["bytes"]] == want_qkv

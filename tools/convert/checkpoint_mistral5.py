@@ -601,7 +601,6 @@ def build(a, Job, fingerprint, die) -> None:
     if out.exists() and not a.force:
         die(f"{out} exists (use --force to overwrite)")
     exl = getattr(a, "exl3", None)
-    vision = not a.no_vision and not exl
     try:
         if exl:
             import mistral5_exl3 as adapter
@@ -610,6 +609,7 @@ def build(a, Job, fingerprint, die) -> None:
         else:
             ck = Checkpoint(a.checkpoint)
             worker = _job
+        vision = not a.no_vision and "vision_encoder" in ck.params and (not exl or "vision_encoder.patch_conv.weight" in ck.t)
         g = Geometry(ck.params)
         plan = (adapter.Plan if exl else Plan)(ck, g, vision)
         experts = (adapter.Experts if exl else Experts)(ck, g)

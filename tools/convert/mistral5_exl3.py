@@ -15,31 +15,55 @@ import model_sections as S
 from model_file import ModelFile
 
 
-def hf_params(c):
+def hf_params(c, root=None):
     """Expand HF's flattened text config into the consolidated geometry."""
-    if "moe" in c:
-        return dict(c)
     p = dict(c)
-    for group in ("gdp", "dsa", "moe"):
-        p[group] = {k.removeprefix(group + "_"): v for k, v in c.items() if k.startswith(group + "_")}
-    p["moe"].update(shortcut_moe_pos1=c["moe_shortcut_pos1"], renorm_strategy="NORMALIZED_SIGMOID")
-    p["gdp"].update(output_gate="mamba2", decay=dict(activation="softplus", lower_bound=c.get("gdp_decay_lower_bound")))
-    p.update(dim=c["hidden_size"], hidden_dim=c["intermediate_size"], norm_eps=c["rms_norm_eps"],
-             n_heads=c["num_attention_heads"], n_kv_heads=c["num_key_value_heads"],
-             n_layers=len(c["hybrid_layer_pattern"]), layer_naming_convention="megatron", nope="nope",
-             residual=dict(wide_residual=dict(num_residuals=c["wide_residual_num_streams"],
-                                              retention=dict(max_forget=c["wide_residual_max_forget"]))))
+    if "moe" not in p:
+        for group in ("gdp", "dsa", "moe"):
+            p[group] = {k.removeprefix(group + "_"): v for k, v in c.items() if k.startswith(group + "_")}
+        p["moe"].update(shortcut_moe_pos1=c["moe_shortcut_pos1"], renorm_strategy="NORMALIZED_SIGMOID")
+        p["gdp"].update(output_gate="mamba2", decay=dict(activation="softplus", lower_bound=c.get("gdp_decay_lower_bound")))
+        p.update(dim=c["hidden_size"], hidden_dim=c["intermediate_size"], norm_eps=c["rms_norm_eps"],
+                 n_heads=c["num_attention_heads"], n_kv_heads=c["num_key_value_heads"],
+                 n_layers=len(c["hybrid_layer_pattern"]), layer_naming_convention="megatron", nope="nope",
+                 residual=dict(wide_residual=dict(num_residuals=c["wide_residual_num_streams"],
+                                                  retention=dict(max_forget=c["wide_residual_max_forget"]))))
+    if "vision_encoder" not in p and isinstance(root, dict) and root.get("vision_config"):
+        ve = dict(root["vision_config"])
+        ve.setdefault("max_image_size", ve.get("image_size", 1540))
+        for k in ("spatial_merge_size", "image_token_id", "image_break_token_id", "image_end_token_id"):
+            if k not in ve and k in root:
+                ve[k] = root[k]
+        p["vision_encoder"] = ve
     return p
 
 
 def canonical(key, g, compact):
     key = key.removeprefix("model.").removeprefix("language_model.").replace("mtp.layers.", "mtp_layers.")
-    roots = {"embed_tokens": "tok_embeddings", "lm_head": "output", "mtp.fc": "mtp_linear",
-             "mtp.eh_proj": "mtp_linear", "mtp.pre_fc_norm_embedding": "mtp_norm_e",
-             "mtp.pre_fc_norm_hidden": "mtp_norm_h", "mtp.norm": "mtp_norm"}
+    roots = {
+        "embed_tokens": "tok_embeddings",
+        "lm_head": "output",
+        "mtp.fc": "mtp_linear",
+        "mtp.eh_proj": "mtp_linear",
+        "mtp.pre_fc_norm_embedding": "mtp_norm_e",
+        "mtp.pre_fc_norm_hidden": "mtp_norm_h",
+        "mtp.norm": "mtp_norm",
+        "vision_tower.patch_conv": "vision_encoder.patch_conv",
+        "vision_tower.ln_pre": "vision_encoder.ln_pre",
+        "multi_modal_projector.pre_mm_projector_norm": "pre_mm_projector_norm",
+        "multi_modal_projector.patch_merger": "patch_merger.merging_layer",
+        "multi_modal_projector.w_in": "vision_language_adapter.w_in",
+        "multi_modal_projector.w_out": "vision_language_adapter.w_out",
+    }
     for src, dst in roots.items():
         if key.startswith(src + "."):
             return dst + key[len(src):]
+    if key.startswith("vision_tower.layers."):
+        key = "vision_encoder.transformer.layers." + key[len("vision_tower.layers."):]
+        for src, dst in ((".attention.q_proj.", ".attention.wq."), (".attention.k_proj.", ".attention.wk."),
+                         (".attention.v_proj.", ".attention.wv."), (".attention.o_proj.", ".attention.wo.")):
+            key = key.replace(src, dst)
+        return key
     match = re.fullmatch(r"(mtp_layers|layers)\.(\d+)\.(.*)", key)
     if not match:
         return key
@@ -125,7 +149,7 @@ class Checkpoint(M.Checkpoint):
         elif (src / "params.json").is_file():
             self.params = json.loads((src / "params.json").read_text())
         else:
-            self.params = hf_params(cfg.get("text_config", cfg))
+            self.params = hf_params(cfg.get("text_config", cfg), cfg)
         if not self.base and not (self.dir / "tekken.json").is_file():
             self.dir = src
             if not (src / "tekken.json").is_file():
@@ -226,6 +250,20 @@ class Checkpoint(M.Checkpoint):
 class Plan(M.Plan):
     _USE_EXL3_DENSE = os.environ.get("BASALT_EXL3_DENSE", "1") != "0"
 
+    def bf16(self, name, src, shape):
+        if len(shape) == 2:
+            return self.bf16_cat(name, [src], [shape[0]], shape[1])
+        super().bf16(name, src, shape)
+
+    def bf16_cat(self, name, srcs, rows, cols, pad_to=0):
+        for s, r in zip(srcs, rows):
+            self.ck.need(s, "BF16", [r, cols])
+        if not any(s in self.ck.linear and len(self.ck.linear[s]) == 3 for s in srcs):
+            return super().bf16_cat(name, srcs, rows, cols, pad_to=pad_to)
+        total = sum(rows)
+        padded = (total + pad_to - 1) // pad_to * pad_to if pad_to else total
+        self.add(name, "BF16", [padded, cols], ("exl3_bf16", srcs, rows, cols, padded - total), "exl3_bf16")
+
     def mx(self, name, srcs, rows, cols, own=False):
         if self._USE_EXL3_DENSE and len(srcs) <= 4 and cols % 128 == 0 and all(r % 128 == 0 for r in rows):
             specs = [self.ck.need(s, "BF16", [r, cols]) if s.endswith(".weight") and (s[:-7] + ".trellis") in self.ck.t else None
@@ -250,6 +288,14 @@ class Plan(M.Plan):
             for ot0 in range(0, ot_total, 1024):
                 yield "exl3_strip", t_spec, ot0, min(ot_total, ot0 + 1024)
             yield "exl3_vecs", suh_spec, svh_spec
+            return
+        if spec[0] == "exl3_bf16":
+            _, srcs, rows, cols, pad_rows = spec
+            for s, n in zip(srcs, rows):
+                for i in range(0, n, 256):
+                    yield "bf16", self.ck.linear.get(s, self.ck.t.get(s)), i, min(n, i + 256)
+            if pad_rows:
+                yield "zeros", 2 * cols * pad_rows
             return
         _, srcs, rows, _, _ = spec
         for s, n in zip(srcs, rows):
@@ -285,6 +331,10 @@ def job(args):
         return finite(array(suh_spec, "<f2")).tobytes() + finite(array(svh_spec, "<f2")).tobytes()
     if args[0] == "dense":
         return M.mxfp8_scaled(dense(*args[1:]), None)
+    if args[0] == "bf16":
+        return bf16(dense(*args[1:]))
+    if args[0] == "zeros":
+        return bytes(args[1])
     tiles, vectors = [], []
     for t, u, v in args[1]:
         tiles.append(array(t, "<u2").transpose(1, 0, 2).tobytes())
