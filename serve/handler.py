@@ -19,6 +19,7 @@ from serve.kittycart_adapter import (
     HISTORY_PATH,
     LEDGER_PATH,
     MAPS_PATH,
+    MORNING_REVIEW_PATH,
     RECEIPTS_PATH,
     inject_context_into_messages,
 )
@@ -587,6 +588,24 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     return self._json(400, {"error": {"message": "limit: expected an integer"}})
                 sc = self.headers.get("X-KittyCart-Scope") or (q.get("scope") or [None])[0]
                 return self._json(200, kc.ledger(scope=sc, limit=lim))
+            if path == MORNING_REVIEW_PATH:
+                if not self._authorized():
+                    return
+                kc = getattr(shared, "kittycart", None)
+                if kc is None:
+                    return self._json(
+                        200,
+                        {
+                            "schema": "kittycart-morning-review-v1",
+                            "scope": "public",
+                            "read_only": True,
+                            "zero_promotions_valid": True,
+                            "personal_working_set": {"status": "zero_promotions", "promoted_ids": [], "demoted_ids": []},
+                        },
+                    )
+                q = parse_qs(urlsplit(self.path).query)
+                sc = self.headers.get("X-KittyCart-Scope") or (q.get("scope") or [None])[0]
+                return self._json(200, kc.morning_review(scope=sc))
             if path.startswith(RECEIPTS_PATH + "/"):
                 if not self._authorized():
                     return

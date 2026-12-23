@@ -25,6 +25,7 @@ RECEIPTS_PATH = "/v1/kittycart/receipts"
 MAPS_PATH = "/v1/kittycart/maps"
 HISTORY_PATH = "/v1/kittycart/history"
 LEDGER_PATH = "/v1/kittycart/ledger"
+MORNING_REVIEW_PATH = "/v1/kittycart/morning-review"
 CARTRIDGES_PATH = "/v1/cartridges"
 EXPORT_REGRESSION_PREFIX = "/v1/kittycart/export-regression/"
 
@@ -186,6 +187,13 @@ class _FFIBinding:
                 ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32,
             ]
             self.lib.kc_stack_ledger_json.restype = ctypes.c_void_p
+
+        self.has_morning_review = hasattr(self.lib, "kc_stack_morning_review_json")
+        if self.has_morning_review:
+            self.lib.kc_stack_morning_review_json.argtypes = [
+                ctypes.c_void_p, ctypes.c_char_p,
+            ]
+            self.lib.kc_stack_morning_review_json.restype = ctypes.c_void_p
 
         self.lib.kc_stack_recent_receipts_json.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_char_p]
         self.lib.kc_stack_recent_receipts_json.restype = ctypes.c_void_p
@@ -408,6 +416,26 @@ class KittyCartAdapter:
         sc_b = scope.strip().encode("utf-8") if scope and scope.strip() else None
         out = self._ffi.take_json(self._ffi.lib.kc_stack_ledger_json(self._handle, sc_b, lim))
         return out if isinstance(out, dict) else {"scope": scope or "public", "events": []}
+
+    def morning_review(self, scope: Optional[str] = None) -> Dict[str, Any]:
+        eff = self.lock_scope or (scope.strip() if scope and scope.strip() else "public")
+        if self.lock_scope and scope and scope.strip() and scope.strip().lower() != self.lock_scope.lower():
+            return {"schema": "kittycart-morning-review-v1", "scope": self.lock_scope, "read_only": True, "error": "scope_denied"}
+        if self._ffi.has_morning_review:
+            sc_b = scope.strip().encode("utf-8") if scope and scope.strip() else None
+            out = self._ffi.take_json(self._ffi.lib.kc_stack_morning_review_json(self._handle, sc_b))
+            if isinstance(out, dict):
+                return out
+        return {
+            "schema": "kittycart-morning-review-v1",
+            "scope": eff,
+            "read_only": True,
+            "zero_promotions_valid": True,
+            "personal_working_set": {"status": "zero_promotions", "promoted_ids": [], "demoted_ids": [], "rejected_candidates": [], "derived_mib": 0.0, "rollback_generation": 0},
+            "live_observations": {"source": "live_observation", "measured_requests": 0, "warm_time_saved_ms": None, "p95_ttft_ms": None, "failed_checks": []},
+            "replay_estimates": {"source": "replay_estimate", "available": False},
+            "weekly_behaviour_candidate": {"source": "isolated_weekly_candidate", "available": False, "activated_live": False, "architect_kitty_fixed": True},
+        }
 
     def export_regression(
         self,

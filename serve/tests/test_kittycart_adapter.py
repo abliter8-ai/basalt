@@ -284,7 +284,7 @@ class EnabledKittyCartTests(unittest.TestCase):
         self.assertEqual(fx["origin"], "delivery_receipt_unverified")
         self.assertIs(fx["verified_for_learning"], False)
 
-        # 7. IP-605 history + ledger endpoints obey scope boundaries
+        # 7. IP-605 history + ledger + morning-review endpoints obey scope boundaries
         st_h, raw_h = _get(self.base + "/v1/kittycart/history?scope=project:alpha")
         self.assertEqual(st_h, 200)
         self.assertEqual(json.loads(raw_h.decode())["scope"], "project:alpha")
@@ -293,6 +293,12 @@ class EnabledKittyCartTests(unittest.TestCase):
         ld = json.loads(raw_l.decode())
         self.assertEqual(ld["scope"], "project:alpha")
         self.assertTrue(len(ld["events"]) >= 1)
+        st_mr, raw_mr = _get(self.base + "/v1/kittycart/morning-review?scope=project:alpha")
+        self.assertEqual(st_mr, 200)
+        mr = json.loads(raw_mr.decode())
+        self.assertEqual(mr["scope"], "project:alpha")
+        self.assertIs(mr["read_only"], True)
+        self.assertIs(mr["zero_promotions_valid"], True)
 
 
 if __name__ == "__main__":
