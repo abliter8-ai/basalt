@@ -16,6 +16,8 @@ from serve.kittycart_adapter import (
     CARTRIDGES_PATH,
     CAPABILITIES_PATH,
     EXPORT_REGRESSION_PREFIX,
+    HISTORY_PATH,
+    LEDGER_PATH,
     MAPS_PATH,
     RECEIPTS_PATH,
     inject_context_into_messages,
@@ -174,6 +176,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
         kc_requested_model: str | None = None
         kc_req_opts: dict = {}
         kc_started_at: float = 0.0
+        kc_task_id: str | None = None
+        kc_session_id: str | None = None
 
         # a request's session identity, the headers a load balancer names its flows by (tinyllb's order), then the
         # request body's own field; the slot the engine runs a conversation in follows it.  The grok build CLI names
@@ -215,6 +219,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             self.kc_requested_model = None
             self.kc_req_opts = {}
             self.kc_started_at = 0.0
+            self.kc_task_id = None
+            self.kc_session_id = None
 
         def _apply_kittycart(self, req: dict, *, messages=None, prompt: str | None = None) -> str | None:
             kc = getattr(shared, "kittycart", None)
@@ -222,6 +228,13 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 return prompt
             self.kc_started_at = time.perf_counter()
             opts = self.kc_req_opts or {}
+            self.kc_task_id = opts.get("task_id") or (self.headers.get("X-KittyCart-Task-Id") or "").strip() or None
+            self.kc_session_id = (
+                opts.get("session_id")
+                or (self.headers.get("X-KittyCart-Session-Id") or "").strip()
+                or self._session_id(req)
+                or None
+            )
             scope = opts.get("scope") or self.headers.get("X-KittyCart-Scope") or self.headers.get("X-Tenant-Scope") or "public"
             mode = opts.get("mode") or self.headers.get("X-KittyCart-Mode") or None
             strict = bool(opts.get("strict"))
@@ -361,7 +374,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             expose = "X-Request-Id"
             if getattr(shared, "kittycart", None) is not None:
                 expose += (", X-KittyCart-Receipt-Id, X-KittyCart-Mode, X-KittyCart-Effective-Mode, "
-                           "X-KittyCart-Scope, X-KittyCart-Tenant-Key, X-KittyCart-Map-Id, "
+                           "X-KittyCart-Scope, X-KittyCart-Tenant-Key, X-KittyCart-Overlay-Gen, "
+                           "X-KittyCart-Revocation-Epoch, X-KittyCart-Map-Id, "
                            "X-KittyCart-Feel-Active, X-KittyCart-Feel-Gated-Off, X-KittyCart-Scope-Filtered")
             self.send_header("Access-Control-Expose-Headers", expose)    # readable by a page's script
 
@@ -548,14 +562,38 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     lim = int((q.get("limit") or ["50"])[0])
                 except ValueError:
                     return self._json(400, {"error": {"message": "limit: expected an integer"}})
-                sc = (q.get("scope") or [None])[0]
+                sc = (q.get("scope") or [None])[0] or self.headers.get("X-KittyCart-Scope")
                 return self._json(200, kc.recent_receipts(lim, sc))
+            if path == HISTORY_PATH:
+                if not self._authorized():
+                    return
+                kc = getattr(shared, "kittycart", None)
+                if kc is None:
+                    return self._json(200, {"scope": "public", "records": []})
+                q = parse_qs(urlsplit(self.path).query)
+                sc = self.headers.get("X-KittyCart-Scope") or (q.get("scope") or [None])[0]
+                rec_id = (q.get("record_id") or [None])[0]
+                return self._json(200, kc.history(scope=sc, record_id=rec_id))
+            if path == LEDGER_PATH:
+                if not self._authorized():
+                    return
+                kc = getattr(shared, "kittycart", None)
+                if kc is None:
+                    return self._json(200, {"scope": "public", "events": []})
+                q = parse_qs(urlsplit(self.path).query)
+                try:
+                    lim = int((q.get("limit") or ["50"])[0])
+                except ValueError:
+                    return self._json(400, {"error": {"message": "limit: expected an integer"}})
+                sc = self.headers.get("X-KittyCart-Scope") or (q.get("scope") or [None])[0]
+                return self._json(200, kc.ledger(scope=sc, limit=lim))
             if path.startswith(RECEIPTS_PATH + "/"):
                 if not self._authorized():
                     return
                 kc = getattr(shared, "kittycart", None)
                 rid = unquote(path[len(RECEIPTS_PATH) + 1:])
-                row = kc.get_receipt(rid) if kc is not None else None
+                sc = self.headers.get("X-KittyCart-Scope")
+                row = kc.get_receipt(rid, scope=sc) if kc is not None else None
                 if row is None:
                     return self._json(404, {"error": {"message": f"receipt '{rid}' not found"}})
                 return self._json(200, row)
@@ -848,7 +886,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                         return
                     rid = unquote(path[len(EXPORT_REGRESSION_PREFIX):])
                     q_txt = req.get("question") if isinstance(req.get("question"), str) else None
-                    fx = kc.export_regression(rid, question=q_txt)
+                    sc = self.headers.get("X-KittyCart-Scope")
+                    fx = kc.export_regression(rid, question=q_txt, scope=sc)
                     if fx is None:
                         self._json(404, {"error": {"message": f"receipt '{rid}' not found"}})
                         return
@@ -903,6 +942,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     "mode": req.pop("kittycart_mode", None),
                     "strict": req.pop("kittycart_strict", None),
                     "feel_intensity": req.pop("feel_intensity", None),
+                    "task_id": req.pop("kittycart_task_id", None),
+                    "session_id": req.pop("kittycart_session_id", None),
                 }
                 # llama.cpp's tokenizer and template routes name no model: the shown one's tokenizer, as /props describes it
                 raw_model_optional = requested is None and path in (
@@ -966,7 +1007,11 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     if (self.kc_decision is not None and getattr(shared, "kittycart", None) is not None
                             and getattr(self, "svc", None) is not None and len(self.svc.history) > kc_hist0):
                         shared.kittycart.record_completion(
-                            self.kc_decision, self.svc.history[-1], self.kc_started_at or time.perf_counter()
+                            self.kc_decision,
+                            self.svc.history[-1],
+                            self.kc_started_at or time.perf_counter(),
+                            task_id=self.kc_task_id,
+                            session_id=self.kc_session_id,
                         )
             except EngineError as e:                         # the engine failed: not the request's fault
                 if path == "/v1/responses":

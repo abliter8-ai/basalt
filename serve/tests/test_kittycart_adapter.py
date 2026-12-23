@@ -233,7 +233,7 @@ class EnabledKittyCartTests(unittest.TestCase):
             headers={"X-KittyCart-Scope": "project:alpha"},
         )
         self.assertEqual(st_a, 200)
-        self.assertEqual(hdrs_a.get("x-kittycart-tenant-key"), "scope:project:alpha")
+        self.assertEqual(hdrs_a.get("x-kittycart-tenant-key"), "scope:project:alpha:g0:r0")
         self.assertIn("ALPHA_BASALT_SECRET_77", self.svc.tok.decode(self.engine.requests[0][0]))
 
         self.engine.requests.clear()
@@ -243,7 +243,7 @@ class EnabledKittyCartTests(unittest.TestCase):
             headers={"X-KittyCart-Scope": "project:beta"},
         )
         self.assertEqual(st_b, 200)
-        self.assertEqual(hdrs_b.get("x-kittycart-tenant-key"), "scope:project:beta")
+        self.assertEqual(hdrs_b.get("x-kittycart-tenant-key"), "scope:project:beta:g0:r0")
         prompt_b = self.svc.tok.decode(self.engine.requests[0][0])
         self.assertNotIn("ALPHA_BASALT_SECRET_77", prompt_b)
         self.assertGreaterEqual(int(hdrs_b.get("x-kittycart-scope-filtered", "0")), 1)
@@ -281,6 +281,18 @@ class EnabledKittyCartTests(unittest.TestCase):
         st_exp, _, fx = _post_json(self.base + f"/v1/kittycart/export-regression/{rid_in}", {})
         self.assertEqual(st_exp, 200)
         self.assertEqual(fx["schema"], "kittycart-regression-v1")
+        self.assertEqual(fx["origin"], "delivery_receipt_unverified")
+        self.assertIs(fx["verified_for_learning"], False)
+
+        # 7. IP-605 history + ledger endpoints obey scope boundaries
+        st_h, raw_h = _get(self.base + "/v1/kittycart/history?scope=project:alpha")
+        self.assertEqual(st_h, 200)
+        self.assertEqual(json.loads(raw_h.decode())["scope"], "project:alpha")
+        st_l, raw_l = _get(self.base + "/v1/kittycart/ledger?scope=project:alpha")
+        self.assertEqual(st_l, 200)
+        ld = json.loads(raw_l.decode())
+        self.assertEqual(ld["scope"], "project:alpha")
+        self.assertTrue(len(ld["events"]) >= 1)
 
 
 if __name__ == "__main__":

@@ -710,6 +710,12 @@ kittycart-receipt-jsonl.flag = {value = "FILE", default = ""}
 kittycart-receipt-jsonl.help = "append per-request kittyCart telemetry receipts to this JSONL file"
 kittycart-cvec.flag = {choices = ["on", "off"], default = "on"}
 kittycart-cvec.help = "on: gate experimental_speed_projection (cvec=0|1) using kittyCart Type 3 feel_active (default {default}); off: leave Basalt default unchanged"
+kittycart-lock-scope.flag = {value = "SCOPE", default = ""}
+kittycart-lock-scope.help = "trusted transport-locked scope (overrides client X-KittyCart-Scope headers/body)"
+kittycart-overlay-state-dir.flag = {value = "DIR", default = ""}
+kittycart-overlay-state-dir.help = "directory containing <scope>.current.json overlay manifests and revocations.json"
+kittycart-ledger-dir.flag = {value = "DIR", default = ""}
+kittycart-ledger-dir.help = "directory containing per-scope kittyCart event ledgers (events.jsonl)"
 
 [bench]
 "-t".flag = {value = "LIST", type = "custom", section = "run"}

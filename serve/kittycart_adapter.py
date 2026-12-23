@@ -23,6 +23,8 @@ DEFAULT_MODE = "auto"
 CAPABILITIES_PATH = "/v1/kittycart/capabilities"
 RECEIPTS_PATH = "/v1/kittycart/receipts"
 MAPS_PATH = "/v1/kittycart/maps"
+HISTORY_PATH = "/v1/kittycart/history"
+LEDGER_PATH = "/v1/kittycart/ledger"
 CARTRIDGES_PATH = "/v1/cartridges"
 EXPORT_REGRESSION_PREFIX = "/v1/kittycart/export-regression/"
 
@@ -137,6 +139,15 @@ class _FFIBinding:
         ]
         self.lib.kc_stack_open_v2.restype = ctypes.c_void_p
 
+        self.has_v3 = hasattr(self.lib, "kc_stack_open_v3")
+        if self.has_v3:
+            self.lib.kc_stack_open_v3.argtypes = [
+                ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_float,
+                ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32, ctypes.c_char_p,
+                ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
+            ]
+            self.lib.kc_stack_open_v3.restype = ctypes.c_void_p
+
         self.lib.kc_stack_close.argtypes = [ctypes.c_void_p]
         self.lib.kc_stack_close.restype = None
 
@@ -154,6 +165,27 @@ class _FFIBinding:
 
         self.lib.kc_stack_get_receipt_json.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
         self.lib.kc_stack_get_receipt_json.restype = ctypes.c_void_p
+
+        self.has_scoped_receipt = hasattr(self.lib, "kc_stack_get_receipt_scoped_json")
+        if self.has_scoped_receipt:
+            self.lib.kc_stack_get_receipt_scoped_json.argtypes = [
+                ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p,
+            ]
+            self.lib.kc_stack_get_receipt_scoped_json.restype = ctypes.c_void_p
+
+        self.has_history = hasattr(self.lib, "kc_stack_history_json")
+        if self.has_history:
+            self.lib.kc_stack_history_json.argtypes = [
+                ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p,
+            ]
+            self.lib.kc_stack_history_json.restype = ctypes.c_void_p
+
+        self.has_ledger = hasattr(self.lib, "kc_stack_ledger_json")
+        if self.has_ledger:
+            self.lib.kc_stack_ledger_json.argtypes = [
+                ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32,
+            ]
+            self.lib.kc_stack_ledger_json.restype = ctypes.c_void_p
 
         self.lib.kc_stack_recent_receipts_json.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_char_p]
         self.lib.kc_stack_recent_receipts_json.restype = ctypes.c_void_p
@@ -242,6 +274,9 @@ class KittyCartAdapter:
         cvec_enabled: bool = True,
         ekkv_path: str = "",
         top_m_total: int = 5,
+        lock_scope: str = "",
+        overlay_state_dir: str = "",
+        ledger_dir: str = "",
         lib_path: Optional[Path] = None,
     ) -> None:
         resolved_lib = lib_path or _find_library()
@@ -254,24 +289,46 @@ class KittyCartAdapter:
         feel_s = str(Path(feel_path).expanduser()) if feel_path else ""
         receipt_s = str(Path(receipt_jsonl).expanduser()) if receipt_jsonl else ""
         ekkv_s = str(Path(ekkv_path).expanduser()) if ekkv_path else ""
+        lock_s = (lock_scope or os.environ.get("KITTYCART_LOCK_SCOPE", "")).strip()
+        ov_state_raw = (overlay_state_dir or os.environ.get("KITTYCART_OVERLAY_STATE_DIR", "")).strip()
+        ov_state_s = str(Path(ov_state_raw).expanduser()) if ov_state_raw else ""
+        ledger_raw = (ledger_dir or os.environ.get("KITTYCART_LEDGER_DIR", "")).strip()
+        ledger_s = str(Path(ledger_raw).expanduser()) if ledger_raw else ""
 
         self.cvec_enabled = bool(cvec_enabled)
         self.default_mode = default_mode or DEFAULT_MODE
+        self.lock_scope = lock_s or None
         self._console_html = _find_console_html()
-        self._handle = self._ffi.lib.kc_stack_open_v2(
-            carts_csv.encode("utf-8"),
-            overlays_csv.encode("utf-8") if overlays_csv else None,
-            feel_s.encode("utf-8") if feel_s else None,
-            ctypes.c_float(1.0),
-            ekkv_s.encode("utf-8") if ekkv_s else None,
-            self.default_mode.encode("utf-8"),
-            ctypes.c_uint32(int(top_m_total)),
-            b"basalt",
-            receipt_s.encode("utf-8") if receipt_s else None,
-        )
+        if self._ffi.has_v3:
+            self._handle = self._ffi.lib.kc_stack_open_v3(
+                carts_csv.encode("utf-8"),
+                overlays_csv.encode("utf-8") if overlays_csv else None,
+                feel_s.encode("utf-8") if feel_s else None,
+                ctypes.c_float(1.0),
+                ekkv_s.encode("utf-8") if ekkv_s else None,
+                self.default_mode.encode("utf-8"),
+                ctypes.c_uint32(int(top_m_total)),
+                b"basalt",
+                receipt_s.encode("utf-8") if receipt_s else None,
+                lock_s.encode("utf-8") if lock_s else None,
+                ov_state_s.encode("utf-8") if ov_state_s else None,
+                ledger_s.encode("utf-8") if ledger_s else None,
+            )
+        else:
+            self._handle = self._ffi.lib.kc_stack_open_v2(
+                carts_csv.encode("utf-8"),
+                overlays_csv.encode("utf-8") if overlays_csv else None,
+                feel_s.encode("utf-8") if feel_s else None,
+                ctypes.c_float(1.0),
+                ekkv_s.encode("utf-8") if ekkv_s else None,
+                self.default_mode.encode("utf-8"),
+                ctypes.c_uint32(int(top_m_total)),
+                b"basalt",
+                receipt_s.encode("utf-8") if receipt_s else None,
+            )
         if not self._handle:
             raise RuntimeError(
-                f"kc_stack_open_v2 failed (carts={carts_csv!r}, overlays={overlays_csv!r}, feel={feel_s!r})"
+                f"kc_stack_open failed (carts={carts_csv!r}, overlays={overlays_csv!r}, feel={feel_s!r})"
             )
         caps = self.capabilities().get("capabilities") or {}
         self._position_mode = str(caps.get("position_mode") or "single_prefix_only")
@@ -294,6 +351,9 @@ class KittyCartAdapter:
             default_mode=str(getattr(a, "kittycart_mode", DEFAULT_MODE) or DEFAULT_MODE),
             receipt_jsonl=str(getattr(a, "kittycart_receipt_jsonl", "") or "").strip(),
             cvec_enabled=cvec_on,
+            lock_scope=str(getattr(a, "kittycart_lock_scope", "") or "").strip(),
+            overlay_state_dir=str(getattr(a, "kittycart_overlay_state_dir", "") or "").strip(),
+            ledger_dir=str(getattr(a, "kittycart_ledger_dir", "") or "").strip(),
         )
 
     def close(self) -> None:
@@ -315,7 +375,14 @@ class KittyCartAdapter:
     def console_html(self) -> str:
         return self._console_html
 
-    def get_receipt(self, receipt_id: str) -> Optional[Dict[str, Any]]:
+    def get_receipt(self, receipt_id: str, *, scope: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        if self._ffi.has_scoped_receipt:
+            sc_b = scope.strip().encode("utf-8") if scope and scope.strip() else None
+            return self._ffi.take_json(
+                self._ffi.lib.kc_stack_get_receipt_scoped_json(
+                    self._handle, receipt_id.encode("utf-8"), sc_b
+                )
+            )
         return self._ffi.take_json(
             self._ffi.lib.kc_stack_get_receipt_json(self._handle, receipt_id.encode("utf-8"))
         )
@@ -326,14 +393,39 @@ class KittyCartAdapter:
         out = self._ffi.take_json(self._ffi.lib.kc_stack_recent_receipts_json(self._handle, lim, scope_b))
         return out if isinstance(out, list) else []
 
-    def export_regression(self, receipt_id: str, question: Optional[str] = None) -> Optional[Dict[str, Any]]:
-        rcpt = self.get_receipt(receipt_id)
+    def history(self, scope: Optional[str] = None, record_id: Optional[str] = None) -> Dict[str, Any]:
+        if not self._ffi.has_history:
+            return {"scope": self.lock_scope or (scope or "public"), "records": []}
+        sc_b = scope.strip().encode("utf-8") if scope and scope.strip() else None
+        rid_b = record_id.strip().encode("utf-8") if record_id and record_id.strip() else None
+        out = self._ffi.take_json(self._ffi.lib.kc_stack_history_json(self._handle, sc_b, rid_b))
+        return out if isinstance(out, dict) else {"scope": scope or "public", "records": []}
+
+    def ledger(self, scope: Optional[str] = None, limit: int = 50) -> Dict[str, Any]:
+        if not self._ffi.has_ledger:
+            return {"scope": self.lock_scope or (scope or "public"), "events": []}
+        lim = max(1, min(int(limit), 500))
+        sc_b = scope.strip().encode("utf-8") if scope and scope.strip() else None
+        out = self._ffi.take_json(self._ffi.lib.kc_stack_ledger_json(self._handle, sc_b, lim))
+        return out if isinstance(out, dict) else {"scope": scope or "public", "events": []}
+
+    def export_regression(
+        self,
+        receipt_id: str,
+        question: Optional[str] = None,
+        *,
+        scope: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        rcpt = self.get_receipt(receipt_id, scope=scope)
         if rcpt is None:
             return None
         mode = rcpt.get("effective_mode") or rcpt.get("mode") or self.default_mode
         return {
             "schema": "kittycart-regression-v1",
+            "origin": "delivery_receipt_unverified",
+            "verified_for_learning": False,
             "id": f"REG-{rcpt.get('receipt_id', receipt_id)}",
+            "task_id": rcpt.get("task_id"),
             "bucket": "console_export",
             "scope": rcpt.get("scope", "public"),
             "mode": mode,
@@ -392,6 +484,8 @@ class KittyCartAdapter:
             "X-KittyCart-Effective-Mode": str(dec.get("effective_mode") or ""),
             "X-KittyCart-Scope": str(dec.get("scope") or "public"),
             "X-KittyCart-Tenant-Key": str(dec.get("tenant_key") or "public"),
+            "X-KittyCart-Overlay-Gen": str(int(dec.get("overlay_generation") or 0)),
+            "X-KittyCart-Revocation-Epoch": str(int(dec.get("revocation_epoch") or 0)),
             "X-KittyCart-Feel-Active": "true" if dec.get("feel_active") else "false",
             "X-KittyCart-Feel-Gated-Off": "true" if dec.get("feel_gated_off") else "false",
             "X-KittyCart-Scope-Filtered": str(int(dec.get("scope_filtered_count") or 0)),
@@ -405,20 +499,44 @@ class KittyCartAdapter:
         dec: Dict[str, Any],
         hist_row: Optional[Dict[str, Any]],
         started_at: float,
+        *,
+        task_id: Optional[str] = None,
+        session_id: Optional[str] = None,
     ) -> None:
         if not dec:
             return
         hist = hist_row or {}
         elapsed_ms = round((time.perf_counter() - started_at) * 1000.0, 2)
         prefill = int(hist.get("prompt_tokens") or 0)
+        has_reused = "reused" in hist and hist.get("reused") is not None
         cached = int(hist.get("reused") or 0)
         completion = int(hist.get("output_tokens") or 0)
+        raw_pm = hist.get("prompt_ms")
+        measured_prefill_ms = (
+            round(float(raw_pm), 2)
+            if isinstance(raw_pm, (int, float)) and not isinstance(raw_pm, bool)
+            else None
+        )
+        raw_ttft = hist.get("ttft_ms")
+        ttft_ms = (
+            round(float(raw_ttft), 2)
+            if isinstance(raw_ttft, (int, float)) and not isinstance(raw_ttft, bool)
+            else None
+        )
+        card_versions: Dict[str, str] = {}
+        for h in dec.get("hits") or []:
+            rid = h.get("record_id")
+            fver = h.get("fact_version")
+            if rid and fver:
+                card_versions[str(rid)] = str(fver)
         rcpt = {
             "receipt_id": dec.get("receipt_id") or "",
             "timestamp_unix_ms": int(time.time() * 1000),
             "revision": dec.get("revision") or "",
             "scope": dec.get("scope") or "public",
             "tenant_key": dec.get("tenant_key") or "public",
+            "task_id": task_id,
+            "session_id": session_id,
             "engine_id": "basalt",
             "capabilities_mode": self._position_mode,
             "mode": dec.get("mode") or self.default_mode,
@@ -426,6 +544,9 @@ class KittyCartAdapter:
             "route_mode": dec.get("route_mode") or "",
             "map_id": dec.get("map_id"),
             "delivered_cards": [h.get("record_id") for h in (dec.get("hits") or []) if h.get("record_id")],
+            "card_versions": card_versions,
+            "overlay_generation": int(dec.get("overlay_generation") or 0),
+            "revocation_epoch": int(dec.get("revocation_epoch") or 0),
             "rejected_alternatives": dec.get("rejected_alternatives") or [],
             "filter_reasons": dec.get("filter_reasons") or [],
             "private_overlay_hits": int(dec.get("private_overlay_hits") or 0),
@@ -439,6 +560,15 @@ class KittyCartAdapter:
             "prefill_tokens": prefill,
             "prefix_cached_tokens": cached,
             "completion_tokens": completion,
+            "measured_prefill_ms": measured_prefill_ms,
+            "ttft_ms": ttft_ms,
+            "completion_ms": elapsed_ms,
+            "metric_availability": {
+                "prefill_ms": measured_prefill_ms is not None,
+                "ttft_ms": ttft_ms is not None,
+                "completion_ms": True,
+                "cached_tokens": has_reused,
+            },
             "total_ms": elapsed_ms,
         }
         payload = json.dumps(rcpt, ensure_ascii=False).encode("utf-8")

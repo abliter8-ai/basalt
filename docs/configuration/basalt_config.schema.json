@@ -61,7 +61,10 @@
     "kittycart-feel": {"type": ["string", "number"], "description": "Type 3 feel/disposition .ekcart cartridge path"},
     "kittycart-mode": {"enum": ["auto", "hybrid-map", "rag-pack", "kv-resident", "guided-only", "off"], "description": "kittyCart default injection mode (default {default})"},
     "kittycart-receipt-jsonl": {"type": ["string", "number"], "description": "append per-request kittyCart telemetry receipts to this JSONL file"},
-    "kittycart-cvec": {"enum": ["on", "off"], "description": "on: gate experimental_speed_projection (cvec=0|1) using kittyCart Type 3 feel_active (default {default}); off: leave Basalt default unchanged"}
+    "kittycart-cvec": {"enum": ["on", "off"], "description": "on: gate experimental_speed_projection (cvec=0|1) using kittyCart Type 3 feel_active (default {default}); off: leave Basalt default unchanged"},
+    "kittycart-lock-scope": {"type": ["string", "number"], "description": "trusted transport-locked scope (overrides client X-KittyCart-Scope headers/body)"},
+    "kittycart-overlay-state-dir": {"type": ["string", "number"], "description": "directory containing <scope>.current.json overlay manifests and revocations.json"},
+    "kittycart-ledger-dir": {"type": ["string", "number"], "description": "directory containing per-scope kittyCart event ledgers (events.jsonl)"}
    }
   },
   "engine": {"description": "What applies to every model that takes it.", "type": "object", "allOf": [{"$ref": "#/$defs/modelSettings"}, {"$ref": "#/$defs/engineFlags"}], "unevaluatedProperties": false},
