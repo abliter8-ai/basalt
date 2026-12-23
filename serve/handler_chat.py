@@ -47,6 +47,7 @@ class ChatRoutes:
             req.get("parallel_tool_calls") is not False), tools)
         self.svc.reasoning_budget(req)                         # a bad value is a 400 before streaming
         stop_strings(req)                                 # likewise a bad stop
+        self._apply_kittycart(req, messages=messages)
         self._open_live("chatcmpl-" + uuid.uuid4().hex[:24], req)
         req[LOGPROBS_KEY] = checked_logprobs(req)         # and a bad logprobs / top_logprobs
         self._take_turn(bool(req.get("stream")), messages=messages)
@@ -244,6 +245,7 @@ class ChatRoutes:
             stop_strings(req)
         except ValueError as e:
             raise ResponsesError(str(e), "stop") from None
+        self._apply_kittycart(req, messages=messages)
         self._open_live(responses_api.new_id("resp"), req)
         self._take_turn(bool(req.get("stream")), messages=messages)
         self.svc.load()
@@ -278,6 +280,7 @@ class ChatRoutes:
         self.svc.require_more_samplers(req)              # likewise a sampler the server was not started for
         req[LOGPROBS_KEY] = checked_logprobs(req)         # Basalt's logprobs, as Chat Completions takes them
         stop_strings(req)                                 # likewise a bad stop
+        self._apply_kittycart(req, messages=messages)
         self._open_live("msg_" + uuid.uuid4().hex[:24], req)
         self._take_turn(bool(req.get("stream")), messages=messages)
         self.svc.load()

@@ -53,6 +53,7 @@ from serve.security import (LOOPBACK_NAMES, allowed_hosts_of, api_key_from_file,
                             exposed_without_key, lan_addresses, origins_of, url_host)
 from serve.router import Router  # noqa: E402
 from serve.startup import Registry, Shared  # noqa: E402
+from serve.kittycart_adapter import KittyCartAdapter  # noqa: E402
 from serve.service_sleep import meminfo_mib  # noqa: E402
 from serve.service import Service  # noqa: E402
 from serve.engine.progress import load_progress                             # noqa: E402
@@ -686,6 +687,10 @@ def main() -> int:
     except ValueError as e:
         fail(str(e))
     shared = Shared(logs)
+    try:
+        shared.kittycart = KittyCartAdapter.from_args(a)
+    except Exception as e:
+        fail(f"--kittycart: {e}")
     shared.image_sources = image_sources
     shared.settings_view = settings_view(a.config, sys.argv[1:])
     used_argv = settings[0][1]
@@ -942,6 +947,8 @@ def main() -> int:
         closers = [router.stop, httpd.shutdown]
         for s in router.engines:
             closers += [getattr(s.engine, "close", None), s.vision.close if s.vision else None]
+        if shared.kittycart is not None:
+            closers.append(shared.kittycart.close)
         for close in filter(None, closers):
             try:
                 close()

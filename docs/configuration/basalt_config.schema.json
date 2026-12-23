@@ -55,7 +55,13 @@
     "cost-in": {"type": ["string", "number"], "description": "Price of a million input and output tokens, for the dollar figure in the totals."},
     "cost-out": {"type": ["string", "number"], "description": "Price of a million input and output tokens, for the dollar figure in the totals."},
     "cost-cache-write": {"type": ["string", "number"], "description": "Price of a million new (written) and reused (cache-hit) input tokens. A price given on the command line wins over the one saved in the totals file; `POST /api/pricing` changes them while the server runs."},
-    "cost-cache-hit": {"type": ["string", "number"], "description": "Price of a million new (written) and reused (cache-hit) input tokens. A price given on the command line wins over the one saved in the totals file; `POST /api/pricing` changes them while the server runs."}
+    "cost-cache-hit": {"type": ["string", "number"], "description": "Price of a million new (written) and reused (cache-hit) input tokens. A price given on the command line wins over the one saved in the totals file; `POST /api/pricing` changes them while the server runs."},
+    "kittycart-dir": {"type": ["string", "number"], "description": "directory of .ekcart/.ekkv cartridges to load (default: off)"},
+    "kittycart-overlay": {"anyOf": [{"type": ["string", "number"]}, {"type": "array", "items": {"type": ["string", "number"]}}], "description": "scoped private overlay as project:name=PATH or user:name=PATH (repeatable)"},
+    "kittycart-feel": {"type": ["string", "number"], "description": "Type 3 feel/disposition .ekcart cartridge path"},
+    "kittycart-mode": {"enum": ["auto", "hybrid-map", "rag-pack", "kv-resident", "guided-only", "off"], "description": "kittyCart default injection mode (default {default})"},
+    "kittycart-receipt-jsonl": {"type": ["string", "number"], "description": "append per-request kittyCart telemetry receipts to this JSONL file"},
+    "kittycart-cvec": {"enum": ["on", "off"], "description": "on: gate experimental_speed_projection (cvec=0|1) using kittyCart Type 3 feel_active (default {default}); off: leave Basalt default unchanged"}
    }
   },
   "engine": {"description": "What applies to every model that takes it.", "type": "object", "allOf": [{"$ref": "#/$defs/modelSettings"}, {"$ref": "#/$defs/engineFlags"}], "unevaluatedProperties": false},

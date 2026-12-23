@@ -698,6 +698,18 @@ cost-cache-write.doc = {type = "USD per million tokens, at least 0", default = "
 cost-cache-hit.flag = {value = "USD", type = "cost"}
 cost-cache-hit.help = "price per million reused (cache-hit) input tokens (default: same as --cost-in)"
 cost-cache-hit.doc_in = "cost-cache-write"
+kittycart-dir.flag = {value = "DIR", default = ""}
+kittycart-dir.help = "directory of .ekcart/.ekkv cartridges to load (default: off)"
+kittycart-overlay.flag = {value = "SCOPE=DIR", action = "append"}
+kittycart-overlay.help = "scoped private overlay as project:name=PATH or user:name=PATH (repeatable)"
+kittycart-feel.flag = {value = "FILE", default = ""}
+kittycart-feel.help = "Type 3 feel/disposition .ekcart cartridge path"
+kittycart-mode.flag = {value = "MODE", choices = ["auto", "hybrid-map", "rag-pack", "kv-resident", "guided-only", "off"], default = "auto"}
+kittycart-mode.help = "kittyCart default injection mode (default {default})"
+kittycart-receipt-jsonl.flag = {value = "FILE", default = ""}
+kittycart-receipt-jsonl.help = "append per-request kittyCart telemetry receipts to this JSONL file"
+kittycart-cvec.flag = {choices = ["on", "off"], default = "on"}
+kittycart-cvec.help = "on: gate experimental_speed_projection (cvec=0|1) using kittyCart Type 3 feel_active (default {default}); off: leave Basalt default unchanged"
 
 [bench]
 "-t".flag = {value = "LIST", type = "custom", section = "run"}

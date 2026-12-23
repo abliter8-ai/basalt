@@ -11,7 +11,15 @@ import threading
 import time
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
+from serve.kittycart_adapter import (
+    CARTRIDGES_PATH,
+    CAPABILITIES_PATH,
+    EXPORT_REGRESSION_PREFIX,
+    MAPS_PATH,
+    RECEIPTS_PATH,
+    inject_context_into_messages,
+)
 from serve.api.logs import stream_logs
 from serve.api.responses import error_body as responses_error_body
 from serve import ROOT
@@ -100,7 +108,7 @@ V1_V1_ALIASES = {"/v1/v1/messages": "/v1/messages", "/v1/v1/messages/count_token
 # page: they stay on the web listener, and the page reaches the client APIs on the API origin it is given. The health
 # checks answer on both: a proxy in front of the API reads them as much as a watcher of the page does.
 WEB_PATHS = frozenset({
-    "", "/api-monitor", "/status",
+    "", "/api-monitor", "/status", "/console", "/kittycart",
     "/api/state/stream", "/api/logs", "/api/logs/stream", "/api/monitor", "/api/monitor/clear",
     "/api/pricing", "/api/totals-reset", "/api/docs/search", "/api/docs/read", "/api/salty/config",
     "/load", "/unload", "/sleep", "/wake", "/pause", "/models/load", "/models/unload",
@@ -160,6 +168,12 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
         turn = None                                         # this request's router turn
         sse_open = False                                    # the stream's headers went out
         live = None                                         # this request's entry in router.live (answer now)
+        kc_headers: dict[str, str] = {}
+        kc_decision: dict | None = None
+        kc_explicit_cvec: bool = False
+        kc_requested_model: str | None = None
+        kc_req_opts: dict = {}
+        kc_started_at: float = 0.0
 
         # a request's session identity, the headers a load balancer names its flows by (tinyllb's order), then the
         # request body's own field; the slot the engine runs a conversation in follows it.  The grok build CLI names
@@ -190,7 +204,53 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             """A chat response names its request id."""
             if self.live is not None:
                 self.send_header("X-Request-Id", self.live.id)
+            for hk, hv in (self.kc_headers or {}).items():
+                self.send_header(hk, hv)
             super().end_headers()
+
+        def _kittycart_reset(self) -> None:
+            self.kc_headers = {}
+            self.kc_decision = None
+            self.kc_explicit_cvec = False
+            self.kc_requested_model = None
+            self.kc_req_opts = {}
+            self.kc_started_at = 0.0
+
+        def _apply_kittycart(self, req: dict, *, messages=None, prompt: str | None = None) -> str | None:
+            kc = getattr(shared, "kittycart", None)
+            if kc is None:
+                return prompt
+            self.kc_started_at = time.perf_counter()
+            opts = self.kc_req_opts or {}
+            scope = opts.get("scope") or self.headers.get("X-KittyCart-Scope") or self.headers.get("X-Tenant-Scope") or "public"
+            mode = opts.get("mode") or self.headers.get("X-KittyCart-Mode") or None
+            strict = bool(opts.get("strict"))
+            if not strict:
+                rf = req.get("response_format") if isinstance(req.get("response_format"), dict) else None
+                if rf and rf.get("type") in ("json_object", "json_schema"):
+                    strict = True
+                tc = req.get("tool_choice")
+                if tc == "required" or isinstance(tc, dict) or req.get("grammar") or req.get("grammar_schema"):
+                    strict = True
+            feel_ov = opts.get("feel_intensity")
+            feel_f = float(feel_ov) if isinstance(feel_ov, (int, float)) and not isinstance(feel_ov, bool) else -1.0
+            if messages is not None:
+                dec = kc.route_messages(messages, scope=str(scope), mode=mode, strict_request=strict, feel_intensity=feel_f)
+                self.kc_decision = dec
+                self.kc_headers = kc.headers_for(dec)
+                inject_context_into_messages(messages, dec.get("context_block") or "")
+            else:
+                dec = kc.route_prompt(prompt or "", scope=str(scope), mode=mode, strict_request=strict, feel_intensity=feel_f)
+                self.kc_decision = dec
+                self.kc_headers = kc.headers_for(dec)
+                block = dec.get("context_block") or ""
+                if block and prompt is not None:
+                    prompt = f"{block}\n\n{prompt}"
+            ab_mode = self.svc.ablation_mode() if self.svc is not None else None
+            if (kc.cvec_enabled and ab_mode is not None and not self.kc_explicit_cvec
+                    and self.kc_requested_model not in self.svc.ablation_aliases()):
+                req["experimental_speed_projection"] = bool(dec.get("feel_active") and not dec.get("feel_gated_off"))
+            return prompt
 
         def _open_live(self, rid: str, req: dict) -> None:
             """Register this request under its response id (and the client's x-client-request-id) for answer now."""
@@ -298,7 +358,12 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 asked = "Authorization, Content-Type, x-api-key, anthropic-version, anthropic-beta"
             self.send_header("Access-Control-Allow-Headers", asked)
             self.send_header("Access-Control-Max-Age", "600")
-            self.send_header("Access-Control-Expose-Headers", "X-Request-Id")    # readable by a page's script
+            expose = "X-Request-Id"
+            if getattr(shared, "kittycart", None) is not None:
+                expose += (", X-KittyCart-Receipt-Id, X-KittyCart-Mode, X-KittyCart-Effective-Mode, "
+                           "X-KittyCart-Scope, X-KittyCart-Tenant-Key, X-KittyCart-Map-Id, "
+                           "X-KittyCart-Feel-Active, X-KittyCart-Feel-Gated-Off, X-KittyCart-Scope-Filtered")
+            self.send_header("Access-Control-Expose-Headers", expose)    # readable by a page's script
 
         def do_OPTIONS(self):
             # preflights carry no credentials, so no API key check
@@ -399,6 +464,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
 
         @starting_guard
         def do_GET(self):
+            self._kittycart_reset()
             path = request_path(self.path)
             if not _serves(path, surface):
                 self._drain_body()
@@ -445,6 +511,54 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 if api_script:                              # split ports: before any script, where the client APIs are
                     body = body.replace(b"<script", api_script + b"<script", 1)
                 return self._html(body)
+            if path in ("/console", "/kittycart"):
+                kc = getattr(shared, "kittycart", None)
+                if kc is not None:
+                    body = kc.console_html().encode("utf-8")
+                else:
+                    body = (b"<!doctype html><html><body><h1>kittyCart disabled</h1>"
+                            b"<p>Start basalt serve with --kittycart-dir to enable telemetry.</p></body></html>")
+                if api_script:
+                    body = body.replace(b"<script", api_script + b"<script", 1)
+                return self._html(body)
+            if path == CAPABILITIES_PATH:
+                if not self._authorized():
+                    return
+                kc = getattr(shared, "kittycart", None)
+                return self._json(200, {"enabled": True, **kc.capabilities()} if kc is not None
+                                  else {"enabled": False, "engine_id": "basalt"})
+            if path == MAPS_PATH:
+                if not self._authorized():
+                    return
+                kc = getattr(shared, "kittycart", None)
+                return self._json(200, kc.maps() if kc is not None else [])
+            if path == CARTRIDGES_PATH:
+                if not self._authorized():
+                    return
+                kc = getattr(shared, "kittycart", None)
+                return self._json(200, kc.info() if kc is not None else {"enabled": False, "cartridges": []})
+            if path == RECEIPTS_PATH:
+                if not self._authorized():
+                    return
+                kc = getattr(shared, "kittycart", None)
+                if kc is None:
+                    return self._json(200, [])
+                q = parse_qs(urlsplit(self.path).query)
+                try:
+                    lim = int((q.get("limit") or ["50"])[0])
+                except ValueError:
+                    return self._json(400, {"error": {"message": "limit: expected an integer"}})
+                sc = (q.get("scope") or [None])[0]
+                return self._json(200, kc.recent_receipts(lim, sc))
+            if path.startswith(RECEIPTS_PATH + "/"):
+                if not self._authorized():
+                    return
+                kc = getattr(shared, "kittycart", None)
+                rid = unquote(path[len(RECEIPTS_PATH) + 1:])
+                row = kc.get_receipt(rid) if kc is not None else None
+                if row is None:
+                    return self._json(404, {"error": {"message": f"receipt '{rid}' not found"}})
+                return self._json(200, row)
             if path == "/api/monitor":
                 if not self._authorized():
                     return
@@ -575,6 +689,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
 
         @starting_guard
         def do_POST(self):
+            self._kittycart_reset()
             path = request_path(self.path)   # clients post /v1/messages?beta=true
             if not _serves(path, surface):
                 self._drain_body()
@@ -726,6 +841,19 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                         shown._save_totals()
                     self._json(200, {"status": "reset", "previous": str(prev) if prev else None})
                     return
+                if path.startswith(EXPORT_REGRESSION_PREFIX):
+                    kc = getattr(shared, "kittycart", None)
+                    if kc is None:
+                        self._json(503, {"error": {"type": "server_error", "message": "kittyCart is not enabled"}})
+                        return
+                    rid = unquote(path[len(EXPORT_REGRESSION_PREFIX):])
+                    q_txt = req.get("question") if isinstance(req.get("question"), str) else None
+                    fx = kc.export_regression(rid, question=q_txt)
+                    if fx is None:
+                        self._json(404, {"error": {"message": f"receipt '{rid}' not found"}})
+                        return
+                    self._json(200, fx)
+                    return
                 if path == "/v1/answer_now":
                     rid = req.get("request_id")
                     if rid is not None and not isinstance(rid, str):
@@ -766,6 +894,16 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                         self._json(409, {"error": {"type": "server_error", "message": str(e)}})
                     return
                 requested = req.get("model")
+                self.kc_requested_model = requested if isinstance(requested, str) else None
+                self.kc_explicit_cvec = any(
+                    req.get(k) is not None for k in ("ablate", "crucible_ablate", "experimental_speed_projection")
+                )
+                self.kc_req_opts = {
+                    "scope": req.pop("kittycart_scope", None),
+                    "mode": req.pop("kittycart_mode", None),
+                    "strict": req.pop("kittycart_strict", None),
+                    "feel_intensity": req.pop("feel_intensity", None),
+                }
                 # llama.cpp's tokenizer and template routes name no model: the shown one's tokenizer, as /props describes it
                 raw_model_optional = requested is None and path in (
                     "/tokenize", "/detokenize", "/apply-template", "/v1/completions", "/api/v1/generate",
@@ -789,39 +927,47 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 self.svc.request_ctx.path = path
                 self.svc.request_ctx.model = self.svc.model  # always the served name, never the requested one
                 self.svc.request_ctx.arrived = time.time()   # arrival timestamp for end-to-end / TTFT histograms
-                with document_sources(self._image_access()):   # a document by URL or path follows the image rules
-                    if path == "/v1/responses":
-                        self._responses(req)
-                    elif path == "/v1/chat/completions":
-                        self._openai(req)
-                    elif path == "/v1/completions":
-                        self._completions(req)
-                    elif path == "/api/v1/generate" or path == "/api/extra/generate/stream":
-                        self._kobold_generate(req)
-                    elif path == "/api/extra/tokencount":
-                        text = req.get("prompt")
-                        if not isinstance(text, str):
-                            raise ValueError("prompt: a string")
-                        self._json(200, {"results": [{"value": len(self.svc.tok.encode(text, parse_special=True))}]})
-                    elif path == "/v1/messages":
-                        self._anthropic(req)
-                    elif path == "/v1/messages/count_tokens":
-                        self._count_tokens(req)
-                    elif path == "/tokenize":
-                        self._tokenize(req)
-                    elif path == "/detokenize":
-                        self._detokenize(req)
-                    elif path == "/apply-template":
-                        self._apply_template(req)
-                    else:
-                        family = unimplemented_family(path)   # a family with no route here is not an unknown URL
-                        if family is not None:
-                            self._unsupported(family)
-                        elif path.startswith("/v1/"):         # OpenAI's own shape, which clients parse
-                            self._json(404, {"error": {"type": "invalid_request_error", "param": None,
-                                                       "code": "unknown_url", "message": f"Invalid URL (POST {path})"}})
+                kc_hist0 = len(self.svc.history)
+                try:
+                    with document_sources(self._image_access()):   # a document by URL or path follows the image rules
+                        if path == "/v1/responses":
+                            self._responses(req)
+                        elif path == "/v1/chat/completions":
+                            self._openai(req)
+                        elif path == "/v1/completions":
+                            self._completions(req)
+                        elif path == "/api/v1/generate" or path == "/api/extra/generate/stream":
+                            self._kobold_generate(req)
+                        elif path == "/api/extra/tokencount":
+                            text = req.get("prompt")
+                            if not isinstance(text, str):
+                                raise ValueError("prompt: a string")
+                            self._json(200, {"results": [{"value": len(self.svc.tok.encode(text, parse_special=True))}]})
+                        elif path == "/v1/messages":
+                            self._anthropic(req)
+                        elif path == "/v1/messages/count_tokens":
+                            self._count_tokens(req)
+                        elif path == "/tokenize":
+                            self._tokenize(req)
+                        elif path == "/detokenize":
+                            self._detokenize(req)
+                        elif path == "/apply-template":
+                            self._apply_template(req)
                         else:
-                            self._json(404, {"error": {"message": "not found"}})
+                            family = unimplemented_family(path)   # a family with no route here is not an unknown URL
+                            if family is not None:
+                                self._unsupported(family)
+                            elif path.startswith("/v1/"):         # OpenAI's own shape, which clients parse
+                                self._json(404, {"error": {"type": "invalid_request_error", "param": None,
+                                                           "code": "unknown_url", "message": f"Invalid URL (POST {path})"}})
+                            else:
+                                self._json(404, {"error": {"message": "not found"}})
+                finally:
+                    if (self.kc_decision is not None and getattr(shared, "kittycart", None) is not None
+                            and getattr(self, "svc", None) is not None and len(self.svc.history) > kc_hist0):
+                        shared.kittycart.record_completion(
+                            self.kc_decision, self.svc.history[-1], self.kc_started_at or time.perf_counter()
+                        )
             except EngineError as e:                         # the engine failed: not the request's fault
                 if path == "/v1/responses":
                     self._json(500, responses_error_body(str(e), "server_error", code="server_error"))
@@ -870,6 +1016,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 self.watch_done.set()
             if self.live is not None:
                 router.live.close(self.live)
+            self._kittycart_reset()
 
     return Handler
 

@@ -34,6 +34,7 @@ class Shared:
         self.host_names: set[str] = set(LOOPBACK_NAMES)
         self.telemetry = None
         self.settings_view: dict = {}                 # the --config file and command line, secrets dropped, for /api/salty/config
+        self.kittycart = None
 
 
 @dataclass

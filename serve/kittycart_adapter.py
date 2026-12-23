@@ -1,0 +1,445 @@
+"""Optional zero-dependency kittyCart v2 runtime bridge for Basalt (`libkittycart_ffi`).
+
+Inert when `--kittycart-dir` / `--kittycart-overlay` / `--kittycart-feel` are not set.
+When enabled, routes requests through the Rust `kittycart_ffi` stack (`PositionMode::PreRope`,
+`low_bit_stabilize=True`), preserves Basalt's prompt prefix cache, isolates scoped overlays
+across `tenant_key` boundaries, gates Basalt's `experimental_speed_projection` (`cvec=0|1`) on
+verified `feel_active && !feel_gated_off`, records JSONL receipts, and serves `/console` +
+`/v1/kittycart/*`.
+"""
+from __future__ import annotations
+
+import ctypes
+import glob
+import json
+import os
+import platform
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+
+DEFAULT_MODE = "auto"
+CAPABILITIES_PATH = "/v1/kittycart/capabilities"
+RECEIPTS_PATH = "/v1/kittycart/receipts"
+MAPS_PATH = "/v1/kittycart/maps"
+CARTRIDGES_PATH = "/v1/cartridges"
+EXPORT_REGRESSION_PREFIX = "/v1/kittycart/export-regression/"
+
+
+def _default_lib_candidates() -> List[Path]:
+    ext = "dylib" if platform.system() == "Darwin" else "so"
+    name = f"libkittycart_ffi.{ext}"
+    env_p = os.environ.get("KITTYCART_LIB_PATH", "").strip()
+    cands: List[Path] = []
+    if env_p:
+        p = Path(env_p).expanduser()
+        cands.append(p / name if p.is_dir() else p)
+    here = Path(__file__).resolve()
+    cands.extend([
+        here.parents[2] / "kittyCart" / "target" / "release" / name,
+        here.parents[1] / "lib" / name,
+        Path(f"/opt/kittycart/lib/{name}"),
+        Path(f"/usr/local/lib/{name}"),
+        Path.home() / ".local" / "lib" / name,
+        Path.home() / "Developer" / "kittyCart" / "target" / "release" / name,
+        Path.home() / "ip603" / "kittyCart" / "target" / "release" / name,
+        Path.home() / "ip604" / "kittyCart" / "target" / "release" / name,
+    ])
+    return cands
+
+
+def _find_library() -> Path:
+    for cand in _default_lib_candidates():
+        if cand.is_file():
+            return cand
+    searched = ", ".join(str(p) for p in _default_lib_candidates())
+    raise FileNotFoundError(f"libkittycart_ffi not found (set KITTYCART_LIB_PATH); searched: {searched}")
+
+
+def _find_console_html() -> str:
+    env_h = os.environ.get("KITTYCART_CONSOLE_HTML", "").strip()
+    cands: List[Path] = []
+    if env_h:
+        cands.append(Path(env_h).expanduser())
+    here = Path(__file__).resolve()
+    cands.extend([
+        here.parents[2] / "kittyCart" / "web" / "kittyCart-Console.html",
+        here.parents[1] / "serve" / "web" / "kittyCart-Console.html",
+        Path("/opt/kittycart/web/kittyCart-Console.html"),
+        Path.home() / "Developer" / "kittyCart" / "web" / "kittyCart-Console.html",
+        Path.home() / "ip603" / "kittyCart" / "web" / "kittyCart-Console.html",
+        Path.home() / "ip604" / "kittyCart" / "web" / "kittyCart-Console.html",
+    ])
+    for p in cands:
+        if p.is_file():
+            return p.read_text(encoding="utf-8")
+    return (
+        "<!doctype html><html><head><meta charset='utf-8'><title>kittyCart Console</title></head>"
+        "<body style='font-family:system-ui;background:#0e1015;color:#eef2ff;padding:24px'>"
+        "<h1>kittyCart Console (Basalt)</h1>"
+        "<p>Live telemetry endpoints: <code>/v1/kittycart/capabilities</code>, "
+        "<code>/v1/kittycart/receipts</code>, <code>/v1/kittycart/maps</code>, <code>/v1/cartridges</code>.</p>"
+        "<pre id='out'>Loading...</pre><script>"
+        "Promise.all([fetch('/v1/kittycart/capabilities').then(r=>r.json()),"
+        "fetch('/v1/kittycart/receipts?limit=25').then(r=>r.json())]).then(([c,r])=>{"
+        "document.getElementById('out').textContent=JSON.stringify({capabilities:c,receipts:r},null,2);});"
+        "</script></body></html>"
+    )
+
+
+def discover_cartridges(dir_or_paths: Sequence[str | Path] | str | Path) -> List[Path]:
+    if isinstance(dir_or_paths, (str, Path)):
+        p = Path(dir_or_paths).expanduser()
+        if p.is_dir():
+            found = sorted(Path(x) for x in glob.glob(str(p / "*.ekcart")))
+            if not found:
+                raise FileNotFoundError(f"no .ekcart files in {p}")
+            return found
+        return [p]
+    out: List[Path] = []
+    for item in dir_or_paths:
+        p = Path(item).expanduser()
+        if p.is_dir():
+            out.extend(sorted(Path(x) for x in glob.glob(str(p / "*.ekcart"))))
+        else:
+            out.append(p)
+    return out
+
+
+def parse_overlays(specs: Sequence[str]) -> str:
+    """Validate repeatable `scope=path` specs and return comma-joined form for `kc_stack_open_v2`."""
+    cleaned: List[str] = []
+    for raw in specs:
+        s = str(raw).strip()
+        if not s:
+            continue
+        if "=" not in s:
+            raise ValueError(f"--kittycart-overlay must be SCOPE=PATH (e.g. project:alpha=/path), got {s!r}")
+        scope, _, path = s.partition("=")
+        scope = scope.strip()
+        path_obj = Path(path.strip()).expanduser()
+        if not scope or not path_obj.exists():
+            raise ValueError(f"--kittycart-overlay path not found for scope {scope!r}: {path_obj}")
+        cleaned.append(f"{scope}={path_obj}")
+    return ",".join(cleaned)
+
+
+class _FFIBinding:
+    """C ABI binding to `libkittycart_ffi` loaded lazily via `ctypes`."""
+
+    def __init__(self, lib_path: Path):
+        self.lib_path = lib_path
+        self.lib = ctypes.CDLL(str(lib_path))
+        self.lib.kc_stack_open_v2.argtypes = [
+            ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_float,
+            ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32, ctypes.c_char_p, ctypes.c_char_p,
+        ]
+        self.lib.kc_stack_open_v2.restype = ctypes.c_void_p
+
+        self.lib.kc_stack_close.argtypes = [ctypes.c_void_p]
+        self.lib.kc_stack_close.restype = None
+
+        self.lib.kc_string_free.argtypes = [ctypes.c_void_p]
+        self.lib.kc_string_free.restype = None
+
+        self.lib.kc_stack_route_json.argtypes = [
+            ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
+            ctypes.c_char_p, ctypes.c_uint32, ctypes.c_int32, ctypes.c_float,
+        ]
+        self.lib.kc_stack_route_json.restype = ctypes.c_void_p
+
+        self.lib.kc_stack_record_receipt_json.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        self.lib.kc_stack_record_receipt_json.restype = ctypes.c_int32
+
+        self.lib.kc_stack_get_receipt_json.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        self.lib.kc_stack_get_receipt_json.restype = ctypes.c_void_p
+
+        self.lib.kc_stack_recent_receipts_json.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_char_p]
+        self.lib.kc_stack_recent_receipts_json.restype = ctypes.c_void_p
+
+        self.lib.kc_stack_capabilities_json.argtypes = [ctypes.c_void_p]
+        self.lib.kc_stack_capabilities_json.restype = ctypes.c_void_p
+
+        self.lib.kc_stack_maps_json.argtypes = [ctypes.c_void_p]
+        self.lib.kc_stack_maps_json.restype = ctypes.c_void_p
+
+        self.lib.kc_stack_info_json.argtypes = [ctypes.c_void_p]
+        self.lib.kc_stack_info_json.restype = ctypes.c_void_p
+
+    def take_json(self, ptr: Any) -> Any:
+        if not ptr:
+            return None
+        try:
+            raw = ctypes.cast(ptr, ctypes.c_char_p).value
+            if not raw:
+                return None
+            return json.loads(raw.decode("utf-8"))
+        finally:
+            self.lib.kc_string_free(ptr)
+
+
+def _extract_user_text(messages: Sequence[Dict[str, Any]]) -> str:
+    for msg in reversed(messages):
+        if msg.get("role") != "user":
+            continue
+        content = msg.get("content")
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            parts = []
+            for p in content:
+                if isinstance(p, dict) and p.get("type") in ("text", "input_text", None):
+                    t = p.get("text")
+                    if isinstance(t, str):
+                        parts.append(t)
+            if parts:
+                return " ".join(parts)
+    return ""
+
+
+def inject_context_into_messages(messages: List[Dict[str, Any]], block: str) -> None:
+    """Inject `[Type 2 Map] + [Public Type 1] + [<kittycart_private_overlay>]` cleanly at message 0.
+
+    When message 0 is already a system message, appending `block` AFTER caller's system prompt
+    keeps caller's leading prefix tokens intact while placing public maps ahead of private overlays.
+    """
+    if not block:
+        return
+    if messages and messages[0].get("role") == "system":
+        existing = messages[0].get("content")
+        if existing is None or existing == "":
+            messages[0]["content"] = block
+        elif isinstance(existing, str):
+            sep = "" if existing.endswith("\n") else "\n\n"
+            merged = existing + sep + block
+            parts = getattr(existing, "parts", None)
+            if parts:
+                try:
+                    from serve.frontend import TextParts
+                    messages[0]["content"] = TextParts([*parts, sep + block])
+                    return
+                except Exception:
+                    pass
+            messages[0]["content"] = merged
+        elif isinstance(existing, list):
+            existing.append({"type": "text", "text": "\n\n" + block})
+    else:
+        messages.insert(0, {"role": "system", "content": block})
+
+
+class KittyCartAdapter:
+    """In-process Basalt adapter wrapping `libkittycart_ffi` (`engine_id='basalt'`)."""
+
+    def __init__(
+        self,
+        *,
+        cartridge_dir: str = "",
+        overlays: Sequence[str] = (),
+        feel_path: str = "",
+        default_mode: str = DEFAULT_MODE,
+        receipt_jsonl: str = "",
+        cvec_enabled: bool = True,
+        ekkv_path: str = "",
+        top_m_total: int = 5,
+        lib_path: Optional[Path] = None,
+    ) -> None:
+        resolved_lib = lib_path or _find_library()
+        self._ffi = _FFIBinding(resolved_lib)
+        carts = discover_cartridges(cartridge_dir) if cartridge_dir else []
+        if not carts and not overlays:
+            raise ValueError("kittyCart requires --kittycart-dir and/or --kittycart-overlay when enabled")
+        carts_csv = ",".join(str(p) for p in carts)
+        overlays_csv = parse_overlays(overlays) if overlays else ""
+        feel_s = str(Path(feel_path).expanduser()) if feel_path else ""
+        receipt_s = str(Path(receipt_jsonl).expanduser()) if receipt_jsonl else ""
+        ekkv_s = str(Path(ekkv_path).expanduser()) if ekkv_path else ""
+
+        self.cvec_enabled = bool(cvec_enabled)
+        self.default_mode = default_mode or DEFAULT_MODE
+        self._console_html = _find_console_html()
+        self._handle = self._ffi.lib.kc_stack_open_v2(
+            carts_csv.encode("utf-8"),
+            overlays_csv.encode("utf-8") if overlays_csv else None,
+            feel_s.encode("utf-8") if feel_s else None,
+            ctypes.c_float(1.0),
+            ekkv_s.encode("utf-8") if ekkv_s else None,
+            self.default_mode.encode("utf-8"),
+            ctypes.c_uint32(int(top_m_total)),
+            b"basalt",
+            receipt_s.encode("utf-8") if receipt_s else None,
+        )
+        if not self._handle:
+            raise RuntimeError(
+                f"kc_stack_open_v2 failed (carts={carts_csv!r}, overlays={overlays_csv!r}, feel={feel_s!r})"
+            )
+        caps = self.capabilities().get("capabilities") or {}
+        self._position_mode = str(caps.get("position_mode") or "single_prefix_only")
+
+    @classmethod
+    def from_args(cls, a: Any) -> Optional["KittyCartAdapter"]:
+        kdir = str(getattr(a, "kittycart_dir", "") or "").strip()
+        overlays = list(getattr(a, "kittycart_overlay", None) or ())
+        feel = str(getattr(a, "kittycart_feel", "") or "").strip()
+        if not kdir and not overlays:
+            if feel:
+                raise ValueError("--kittycart-feel requires --kittycart-dir or --kittycart-overlay")
+            return None
+        cvec_raw = getattr(a, "kittycart_cvec", "on")
+        cvec_on = cvec_raw if isinstance(cvec_raw, bool) else str(cvec_raw).strip().lower() not in ("off", "false", "0")
+        return cls(
+            cartridge_dir=kdir,
+            overlays=overlays,
+            feel_path=feel,
+            default_mode=str(getattr(a, "kittycart_mode", DEFAULT_MODE) or DEFAULT_MODE),
+            receipt_jsonl=str(getattr(a, "kittycart_receipt_jsonl", "") or "").strip(),
+            cvec_enabled=cvec_on,
+        )
+
+    def close(self) -> None:
+        h = getattr(self, "_handle", None)
+        if h:
+            self._ffi.lib.kc_stack_close(h)
+            self._handle = None
+
+    def capabilities(self) -> Dict[str, Any]:
+        return self._ffi.take_json(self._ffi.lib.kc_stack_capabilities_json(self._handle)) or {}
+
+    def info(self) -> Dict[str, Any]:
+        return self._ffi.take_json(self._ffi.lib.kc_stack_info_json(self._handle)) or {}
+
+    def maps(self) -> List[Dict[str, Any]]:
+        out = self._ffi.take_json(self._ffi.lib.kc_stack_maps_json(self._handle))
+        return out if isinstance(out, list) else []
+
+    def console_html(self) -> str:
+        return self._console_html
+
+    def get_receipt(self, receipt_id: str) -> Optional[Dict[str, Any]]:
+        return self._ffi.take_json(
+            self._ffi.lib.kc_stack_get_receipt_json(self._handle, receipt_id.encode("utf-8"))
+        )
+
+    def recent_receipts(self, limit: int = 50, scope: Optional[str] = None) -> List[Dict[str, Any]]:
+        lim = max(1, min(int(limit), 500))
+        scope_b = scope.strip().encode("utf-8") if scope and scope.strip() else None
+        out = self._ffi.take_json(self._ffi.lib.kc_stack_recent_receipts_json(self._handle, lim, scope_b))
+        return out if isinstance(out, list) else []
+
+    def export_regression(self, receipt_id: str, question: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        rcpt = self.get_receipt(receipt_id)
+        if rcpt is None:
+            return None
+        mode = rcpt.get("effective_mode") or rcpt.get("mode") or self.default_mode
+        return {
+            "schema": "kittycart-regression-v1",
+            "id": f"REG-{rcpt.get('receipt_id', receipt_id)}",
+            "bucket": "console_export",
+            "scope": rcpt.get("scope", "public"),
+            "mode": mode,
+            "expected_map": rcpt.get("map_id"),
+            "expected_cards": list(rcpt.get("delivered_cards") or []),
+            "forbidden_bleed": [],
+            "question": question or "Regression prompt imported from Basalt kittyCart runtime receipt.",
+        }
+
+    def route_prompt(
+        self,
+        prompt: str,
+        *,
+        scope: str = "public",
+        mode: Optional[str] = None,
+        strict_request: bool = False,
+        feel_intensity: float = -1.0,
+    ) -> Dict[str, Any]:
+        mode_b = mode.strip().encode("utf-8") if isinstance(mode, str) and mode.strip() else None
+        scope_b = (scope or "public").strip().encode("utf-8")
+        res = self._ffi.take_json(
+            self._ffi.lib.kc_stack_route_json(
+                self._handle,
+                (prompt or "").encode("utf-8"),
+                mode_b,
+                scope_b,
+                None,
+                ctypes.c_uint32(0),
+                1 if strict_request else 0,
+                ctypes.c_float(feel_intensity),
+            )
+        )
+        return res or {}
+
+    def route_messages(
+        self,
+        messages: Sequence[Dict[str, Any]],
+        *,
+        scope: str = "public",
+        mode: Optional[str] = None,
+        strict_request: bool = False,
+        feel_intensity: float = -1.0,
+    ) -> Dict[str, Any]:
+        prompt = _extract_user_text(messages)
+        return self.route_prompt(
+            prompt, scope=scope, mode=mode, strict_request=strict_request, feel_intensity=feel_intensity
+        )
+
+    @staticmethod
+    def headers_for(dec: Dict[str, Any]) -> Dict[str, str]:
+        if not dec:
+            return {}
+        h = {
+            "X-KittyCart-Receipt-Id": str(dec.get("receipt_id") or ""),
+            "X-KittyCart-Mode": str(dec.get("mode") or ""),
+            "X-KittyCart-Effective-Mode": str(dec.get("effective_mode") or ""),
+            "X-KittyCart-Scope": str(dec.get("scope") or "public"),
+            "X-KittyCart-Tenant-Key": str(dec.get("tenant_key") or "public"),
+            "X-KittyCart-Feel-Active": "true" if dec.get("feel_active") else "false",
+            "X-KittyCart-Feel-Gated-Off": "true" if dec.get("feel_gated_off") else "false",
+            "X-KittyCart-Scope-Filtered": str(int(dec.get("scope_filtered_count") or 0)),
+        }
+        if dec.get("map_id"):
+            h["X-KittyCart-Map-Id"] = str(dec["map_id"])
+        return h
+
+    def record_completion(
+        self,
+        dec: Dict[str, Any],
+        hist_row: Optional[Dict[str, Any]],
+        started_at: float,
+    ) -> None:
+        if not dec:
+            return
+        hist = hist_row or {}
+        elapsed_ms = round((time.perf_counter() - started_at) * 1000.0, 2)
+        prefill = int(hist.get("prompt_tokens") or 0)
+        cached = int(hist.get("reused") or 0)
+        completion = int(hist.get("output_tokens") or 0)
+        rcpt = {
+            "receipt_id": dec.get("receipt_id") or "",
+            "timestamp_unix_ms": int(time.time() * 1000),
+            "revision": dec.get("revision") or "",
+            "scope": dec.get("scope") or "public",
+            "tenant_key": dec.get("tenant_key") or "public",
+            "engine_id": "basalt",
+            "capabilities_mode": self._position_mode,
+            "mode": dec.get("mode") or self.default_mode,
+            "effective_mode": dec.get("effective_mode") or self.default_mode,
+            "route_mode": dec.get("route_mode") or "",
+            "map_id": dec.get("map_id"),
+            "delivered_cards": [h.get("record_id") for h in (dec.get("hits") or []) if h.get("record_id")],
+            "rejected_alternatives": dec.get("rejected_alternatives") or [],
+            "filter_reasons": dec.get("filter_reasons") or [],
+            "private_overlay_hits": int(dec.get("private_overlay_hits") or 0),
+            "scope_filtered_count": int(dec.get("scope_filtered_count") or 0),
+            "fuzzy_snaps": dec.get("fuzzy_snaps") or [],
+            "feel_active": bool(dec.get("feel_active")),
+            "feel_gated_off": bool(dec.get("feel_gated_off")),
+            "feel_tier": dec.get("feel_tier") or "off",
+            "router_us": int(dec.get("router_microseconds") or 0),
+            "nvme_read_us": int(dec.get("io_microseconds") or 0),
+            "prefill_tokens": prefill,
+            "prefix_cached_tokens": cached,
+            "completion_tokens": completion,
+            "total_ms": elapsed_ms,
+        }
+        payload = json.dumps(rcpt, ensure_ascii=False).encode("utf-8")
+        self._ffi.lib.kc_stack_record_receipt_json(self._handle, payload)
