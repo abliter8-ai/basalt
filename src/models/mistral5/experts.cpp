@@ -34,6 +34,7 @@ struct TierExperts::Impl {
     int n_layers = 0, n_expert = 0, k = 0, width = 0, learn_layers = 0;
     int rows_cap = 0, pairs = 0;         // a window's rows and (row, slot) pairs at most: the model's batch rows
     bool off = false;
+    bool spill = false;
     // placement, written between windows: the device tables and their pinned staging; the host's view of each expert
     unsigned long long* d_tab = nullptr;   // [layer][n_expert] card addresses, then [layer][n_expert] the drafter's ring table
     unsigned long long* h_tab = nullptr;   // (0 for an expert the second card holds: the only ones its doorbell takes)
@@ -299,6 +300,7 @@ struct TierExperts::Impl {
         }
         const int n = log_rows * k;
         tier->begin_token(log_rows);
+        int merged = -1;
         for (int l = 0; l < learn_layers; ++l) {   // the MTP block's experts move with the main layers' only
             const int32_t* ids = h_log + (size_t) l * pairs;
             int nu = 0;
@@ -310,12 +312,22 @@ struct TierExperts::Impl {
                 if (!seen) uniq[nu++] = e;
             }
             if (nu == 0) continue;
+            // A file miss can overwrite a RAM slot still used by this window's CPU workers.
+            // Wait only for this group of merges, so later layers can overlap the refill.
+            if (spill && l / layers_per_event != merged) {
+                merged = l / layers_per_event;
+                if (const cudaError_t ce = core::window_sync::host_sync(done_ev[(size_t) merged]); ce != cudaSuccess) {
+                    err = std::string("expert refill fence: ") + cudaGetErrorString(ce);
+                    return false;
+                }
+            }
             tier->stamps_of(l, uniq.data(), nu, before.data());
             core::ExpertTier::Lookup lk;
             if (!tier->lookup(l, uniq.data(), nu, lk, err)) return false;
             tier->promote(l, lk);
             tier->stamp_rows(l, ids, log_rows, k, row_kept.data(), uniq.data(), nu, before.data());
         }
+        if (spill && !tier->await_reads(err)) return false;
         log_rows = 0;
         return true;
     }
@@ -335,6 +347,7 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     std::unique_ptr<TierExperts> out(new TierExperts());
     Impl& p = *out->impl_;
     p.tier = &tier;
+    p.spill = tier.spill().experts > 0;
     p.n_layers = n_layers;
     p.n_expert = g.n_expert;
     p.k = g.n_used;
@@ -511,6 +524,8 @@ bool TierExperts::prompt_begin(cudaStream_t stream, std::string& err) {
     Impl& p = *impl_;
     if (!p.off) return true;
     if (failed(err)) return false;
+    // A refill changes the host pointers that ready() publishes for the prompt.
+    if (p.spill) return p.learn(err) && p.ready(stream, err);
     return p.ready(stream, err) && p.learn(err);
 }
 
