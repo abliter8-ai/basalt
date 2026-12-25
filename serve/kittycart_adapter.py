@@ -14,6 +14,7 @@ import glob
 import json
 import os
 import platform
+import re
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -236,6 +237,118 @@ def _extract_user_text(messages: Sequence[Dict[str, Any]]) -> str:
             if parts:
                 return " ".join(parts)
     return ""
+
+
+_VOLATILE_TAG_PATTERNS = tuple(
+    re.compile(rf"<{tag}\b[^>]*>.*?</{tag}>\s*", re.IGNORECASE | re.DOTALL)
+    for tag in (
+        "kittycart_verified_reference",
+        "kittycart_private_overlay",
+        "kittycart_active_feel",
+        "kittycart_fetched_cards",
+        "kittycart_guided_lookup",
+    )
+)
+_REF_FOOTER_RE = re.compile(
+    r"The top matching Type-1 records from any subsystem map above are already attached inside "
+    r"<kittycart_verified_reference>.*?explicitly provided in the request\.\s*",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _strip_prior_turn_kittycart_tags(text: str) -> str:
+    if "<kittycart_" not in text:
+        return text
+    out = text
+    for pat in _VOLATILE_TAG_PATTERNS:
+        out = pat.sub("", out)
+    out = _REF_FOOTER_RE.sub("", out)
+    return out.lstrip("\r\n")
+
+
+def inject_split_context_into_messages(
+    messages: List[Dict[str, Any]],
+    system_prefix_block: str,
+    turn_context_block: str,
+    legacy_context_block: str = "",
+) -> None:
+    """Engine-agnostic split-turn injector preserving caller system prompt + Type-2 Map prefix at message 0.
+
+    1. Strips stale echoed volatile kittyCart blocks from prior user turns.
+    2. Appends immutable `system_prefix_block` (Type-2 Map / Personal prefix) AFTER caller's `system`
+       prompt (preserving `TextParts`) so shared root/prefix KV checkpoints survive across different
+       questions in the same domain.
+    3. Prepends volatile `turn_context_block` (Type-1 cards / Type-3 feel / private overlay) onto the
+       latest `user` turn strictly after the system/prefix boundary.
+    """
+    sys_blk = (system_prefix_block or "").strip()
+    turn_blk = (turn_context_block or "").strip()
+    if not sys_blk and not turn_blk:
+        inject_context_into_messages(messages, legacy_context_block)
+        return
+
+    # 1. Strip echoed volatile tags from prior user turns
+    user_indices = [i for i, m in enumerate(messages) if m.get("role") == "user"]
+    if len(user_indices) > 1:
+        for idx in user_indices[:-1]:
+            c = messages[idx].get("content")
+            if isinstance(c, str) and "<kittycart_" in c:
+                messages[idx]["content"] = _strip_prior_turn_kittycart_tags(c)
+            elif isinstance(c, list):
+                for part in c:
+                    if isinstance(part, dict) and isinstance(part.get("text"), str) and "<kittycart_" in part["text"]:
+                        part["text"] = _strip_prior_turn_kittycart_tags(part["text"])
+
+    # 2. Append immutable system_prefix_block AFTER caller system prompt (preserving TextParts)
+    if sys_blk:
+        if messages and messages[0].get("role") == "system":
+            existing = messages[0].get("content")
+            if existing is None or existing == "":
+                messages[0]["content"] = sys_blk
+            elif isinstance(existing, str):
+                if sys_blk not in existing:
+                    sep = "" if existing.endswith("\n") else "\n\n"
+                    parts = getattr(existing, "parts", None)
+                    if parts:
+                        try:
+                            from serve.frontend import TextParts
+                            messages[0]["content"] = TextParts([*parts, sep + sys_blk])
+                        except Exception:
+                            messages[0]["content"] = existing + sep + sys_blk
+                    else:
+                        messages[0]["content"] = existing + sep + sys_blk
+            elif isinstance(existing, list):
+                already = any(
+                    isinstance(p, dict) and isinstance(p.get("text"), str) and sys_blk in p["text"]
+                    for p in existing
+                )
+                if not already:
+                    existing.append({"type": "text", "text": "\n\n" + sys_blk})
+        else:
+            messages.insert(0, {"role": "system", "content": sys_blk})
+
+    # 3. Prepend volatile turn_context_block onto the latest user turn
+    if turn_blk:
+        active_user_idx = next((i for i in range(len(messages) - 1, -1, -1) if messages[i].get("role") == "user"), None)
+        if active_user_idx is not None:
+            existing = messages[active_user_idx].get("content")
+            if existing is None or existing == "":
+                messages[active_user_idx]["content"] = turn_blk
+            elif isinstance(existing, str):
+                clean = _strip_prior_turn_kittycart_tags(existing)
+                parts = getattr(existing, "parts", None)
+                if parts and "<kittycart_" not in existing:
+                    try:
+                        from serve.frontend import TextParts
+                        messages[active_user_idx]["content"] = TextParts([turn_blk + "\n\n", *parts])
+                    except Exception:
+                        messages[active_user_idx]["content"] = f"{turn_blk}\n\n{clean}" if clean else turn_blk
+                else:
+                    messages[active_user_idx]["content"] = f"{turn_blk}\n\n{clean}" if clean else turn_blk
+            elif isinstance(existing, list):
+                existing.insert(0, {"type": "text", "text": turn_blk + "\n\n"})
+        else:
+            inject_context_into_messages(messages, turn_blk)
 
 
 def inject_context_into_messages(messages: List[Dict[str, Any]], block: str) -> None:
@@ -589,6 +702,7 @@ class KittyCartAdapter:
             "server_request_id": hist.get("server_request_id"),
             "finish": hist.get("finish"),
             "engine_id": "basalt",
+            "model_id": (pm_dict.get("requested_model") if pm_dict else None) or hist.get("model"),
             "capabilities_mode": self._position_mode,
             "mode": dec.get("mode") or self.default_mode,
             "effective_mode": dec.get("effective_mode") or self.default_mode,

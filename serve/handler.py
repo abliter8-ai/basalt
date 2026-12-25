@@ -22,6 +22,7 @@ from serve.kittycart_adapter import (
     MORNING_REVIEW_PATH,
     RECEIPTS_PATH,
     inject_context_into_messages,
+    inject_split_context_into_messages,
 )
 from serve.api.logs import stream_logs
 from serve.api.responses import error_body as responses_error_body
@@ -256,7 +257,12 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 dec = kc.route_messages(messages, scope=str(scope), mode=mode, strict_request=strict, feel_intensity=feel_f)
                 self.kc_decision = dec
                 self.kc_headers = kc.headers_for(dec)
-                inject_context_into_messages(messages, dec.get("context_block") or "")
+                inject_split_context_into_messages(
+                    messages,
+                    dec.get("system_prefix_block") or "",
+                    dec.get("turn_context_block") or "",
+                    dec.get("context_block") or "",
+                )
             else:
                 dec = kc.route_prompt(prompt or "", scope=str(scope), mode=mode, strict_request=strict, feel_intensity=feel_f)
                 self.kc_decision = dec

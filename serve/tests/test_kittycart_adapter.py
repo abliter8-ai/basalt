@@ -734,6 +734,39 @@ class ReceiptAccountingAndTimingTests(unittest.TestCase):
         finally:
             self._stop_server(tmp2, ad2, hd2)
 
+    def test_split_turn_prefix_invariance_and_model_id(self):
+        """IP-617: Basalt keeps caller system + immutable map in messages[0] and volatile cards on user turn."""
+        from serve.kittycart_adapter import inject_split_context_into_messages
+
+        caller_sys = "You are a concise systems assistant."
+        map_blk = '<kittycart_subsystem_map id="map-eng">\n- Basalt -> EK-09\n</kittycart_subsystem_map>'
+        turn_a = "<kittycart_verified_reference>\n[EK-09] --checkpoint-pool-mib\n</kittycart_verified_reference>"
+        turn_b = "<kittycart_verified_reference>\n[EK-12] --ram-reserve-mib\n</kittycart_verified_reference>"
+
+        ma = [{"role": "system", "content": caller_sys}, {"role": "user", "content": "Question A?"}]
+        inject_split_context_into_messages(ma, map_blk, turn_a)
+        mb = [{"role": "system", "content": caller_sys}, {"role": "user", "content": "Question B?"}]
+        inject_split_context_into_messages(mb, map_blk, turn_b)
+        self.assertEqual(ma[0]["content"], mb[0]["content"])
+        self.assertTrue(ma[0]["content"].startswith(caller_sys))
+        self.assertIn(map_blk, ma[0]["content"])
+        self.assertNotIn("<kittycart_verified_reference>", ma[0]["content"])
+        self.assertIn(turn_a, ma[1]["content"])
+        self.assertIn(turn_b, mb[1]["content"])
+
+        # Prior-turn echoed tags are stripped cleanly on multi-turn follow-up
+        m2 = [
+            {"role": "system", "content": ma[0]["content"]},
+            {"role": "user", "content": ma[1]["content"]},
+            {"role": "assistant", "content": "Answer A."},
+            {"role": "user", "content": "Question B?"},
+        ]
+        inject_split_context_into_messages(m2, map_blk, turn_b)
+        self.assertEqual(m2[0]["content"], ma[0]["content"])
+        self.assertNotIn("<kittycart_verified_reference>", m2[1]["content"])
+        self.assertIn("Question A?", m2[1]["content"])
+        self.assertIn(turn_b, m2[3]["content"])
+
 
 if __name__ == "__main__":
     unittest.main()
