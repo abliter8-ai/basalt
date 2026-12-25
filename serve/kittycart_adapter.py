@@ -522,6 +522,12 @@ class KittyCartAdapter:
             h["X-KittyCart-Map-Id"] = str(dec["map_id"])
         return h
 
+    @staticmethod
+    def _coerce_num(val: Any) -> Optional[float]:
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            return float(val)
+        return None
+
     def record_completion(
         self,
         dec: Dict[str, Any],
@@ -530,6 +536,7 @@ class KittyCartAdapter:
         *,
         task_id: Optional[str] = None,
         session_id: Optional[str] = None,
+        projection_meta: Optional[Dict[str, Any]] = None,
     ) -> None:
         if not dec:
             return
@@ -539,18 +546,32 @@ class KittyCartAdapter:
         has_reused = "reused" in hist and hist.get("reused") is not None
         cached = int(hist.get("reused") or 0)
         completion = int(hist.get("output_tokens") or 0)
-        raw_pm = hist.get("prompt_ms")
-        measured_prefill_ms = (
-            round(float(raw_pm), 2)
-            if isinstance(raw_pm, (int, float)) and not isinstance(raw_pm, bool)
+        raw_pm = self._coerce_num(hist.get("prompt_ms"))
+        measured_prefill_ms = round(raw_pm, 2) if raw_pm is not None else None
+        raw_ttft_ms = self._coerce_num(hist.get("ttft_ms"))
+        if raw_ttft_ms is not None:
+            ttft_ms = round(raw_ttft_ms, 3)
+        else:
+            raw_ttft_s = self._coerce_num(hist.get("ttft_s"))
+            ttft_ms = round(raw_ttft_s * 1000.0, 3) if raw_ttft_s is not None else None
+        raw_arrival = self._coerce_num(hist.get("ttft_from_arrival_ms"))
+        ttft_from_arrival_ms = round(raw_arrival, 3) if raw_arrival is not None else None
+        raw_fv = self._coerce_num(hist.get("first_visible_ms"))
+        first_visible_ms = round(raw_fv, 3) if raw_fv is not None else None
+        raw_ftool = self._coerce_num(hist.get("first_tool_ms"))
+        first_tool_ms = round(raw_ftool, 3) if raw_ftool is not None else None
+        raw_q = self._coerce_num(hist.get("queue_ms"))
+        queue_ms = round(raw_q, 3) if raw_q is not None else None
+        ssd_share = self._coerce_num(hist.get("ssd_share"))
+        pcie_share = self._coerce_num(hist.get("pcie_share"))
+        hit_rate = self._coerce_num(hist.get("hit_rate"))
+        pm_dict = dict(projection_meta) if isinstance(projection_meta, dict) else None
+        projection_applied = (
+            bool(pm_dict.get("projection_applied"))
+            if pm_dict is not None and pm_dict.get("projection_applied") is not None
             else None
         )
-        raw_ttft = hist.get("ttft_ms")
-        ttft_ms = (
-            round(float(raw_ttft), 2)
-            if isinstance(raw_ttft, (int, float)) and not isinstance(raw_ttft, bool)
-            else None
-        )
+        projection_source = str(pm_dict["projection_source"]) if pm_dict and pm_dict.get("projection_source") else None
         card_versions: Dict[str, str] = {}
         for h in dec.get("hits") or []:
             rid = h.get("record_id")
@@ -565,6 +586,8 @@ class KittyCartAdapter:
             "tenant_key": dec.get("tenant_key") or "public",
             "task_id": task_id,
             "session_id": session_id,
+            "server_request_id": hist.get("server_request_id"),
+            "finish": hist.get("finish"),
             "engine_id": "basalt",
             "capabilities_mode": self._position_mode,
             "mode": dec.get("mode") or self.default_mode,
@@ -588,14 +611,29 @@ class KittyCartAdapter:
             "prefill_tokens": prefill,
             "prefix_cached_tokens": cached,
             "completion_tokens": completion,
+            "first_server_tok_ms": float(ttft_ms) if ttft_ms is not None else 0.0,
+            "first_visible_tok_ms": float(first_visible_ms) if first_visible_ms is not None else 0.0,
             "measured_prefill_ms": measured_prefill_ms,
             "ttft_ms": ttft_ms,
+            "ttft_from_arrival_ms": ttft_from_arrival_ms,
+            "first_visible_ms": first_visible_ms,
+            "first_tool_ms": first_tool_ms,
+            "queue_ms": queue_ms,
+            "ssd_share": round(ssd_share, 4) if ssd_share is not None else None,
+            "pcie_share": round(pcie_share, 4) if pcie_share is not None else None,
+            "hit_rate": round(hit_rate, 4) if hit_rate is not None else None,
+            "projection_applied": projection_applied,
+            "projection_source": projection_source,
+            "projection_meta": pm_dict,
             "completion_ms": elapsed_ms,
             "metric_availability": {
                 "prefill_ms": measured_prefill_ms is not None,
                 "ttft_ms": ttft_ms is not None,
+                "first_visible_ms": first_visible_ms is not None,
+                "first_tool_ms": first_tool_ms is not None,
                 "completion_ms": True,
                 "cached_tokens": has_reused,
+                "ssd_share": ssd_share is not None,
             },
             "total_ms": elapsed_ms,
         }

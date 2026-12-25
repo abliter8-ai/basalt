@@ -179,6 +179,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
         kc_started_at: float = 0.0
         kc_task_id: str | None = None
         kc_session_id: str | None = None
+        kc_server_request_id: str | None = None
+        kc_projection_meta: dict = {}
 
         # a request's session identity, the headers a load balancer names its flows by (tinyllb's order), then the
         # request body's own field; the slot the engine runs a conversation in follows it.  The grok build CLI names
@@ -222,6 +224,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             self.kc_started_at = 0.0
             self.kc_task_id = None
             self.kc_session_id = None
+            self.kc_server_request_id = None
+            self.kc_projection_meta = {}
 
         def _apply_kittycart(self, req: dict, *, messages=None, prompt: str | None = None) -> str | None:
             kc = getattr(shared, "kittycart", None)
@@ -261,9 +265,32 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 if block and prompt is not None:
                     prompt = f"{block}\n\n{prompt}"
             ab_mode = self.svc.ablation_mode() if self.svc is not None else None
+            aliases = self.svc.ablation_aliases() if self.svc is not None else set()
             if (kc.cvec_enabled and ab_mode is not None and not self.kc_explicit_cvec
-                    and self.kc_requested_model not in self.svc.ablation_aliases()):
+                    and self.kc_requested_model not in aliases):
                 req["experimental_speed_projection"] = bool(dec.get("feel_active") and not dec.get("feel_gated_off"))
+                proj_source = "kittycart_cvec"
+            elif ab_mode is None:
+                proj_source = "ablation_off"
+            elif self.kc_explicit_cvec:
+                proj_source = "explicit_override"
+            elif self.kc_requested_model in aliases:
+                proj_source = "ablation_alias"
+            elif not kc.cvec_enabled:
+                proj_source = "cvec_disabled"
+            elif ab_mode == "all":
+                proj_source = "mode_all"
+            else:
+                proj_source = "ablation_off"
+            self.kc_projection_meta = {
+                "projection_applied": bool(req.get("experimental_speed_projection")),
+                "projection_source": proj_source,
+                "ablation_mode": ab_mode,
+                "requested_model": self.kc_requested_model,
+                "explicit_override": self.kc_explicit_cvec,
+                "cvec_enabled": bool(kc.cvec_enabled),
+                "feel_gated_off": bool(dec.get("feel_gated_off")),
+            }
             return prompt
 
         def _open_live(self, rid: str, req: dict) -> None:
@@ -987,7 +1014,9 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 self.svc.request_ctx.path = path
                 self.svc.request_ctx.model = self.svc.model  # always the served name, never the requested one
                 self.svc.request_ctx.arrived = time.time()   # arrival timestamp for end-to-end / TTFT histograms
-                kc_hist0 = len(self.svc.history)
+                self.kc_server_request_id = self.svc.next_request_id()
+                self.svc.request_ctx.server_request_id = self.kc_server_request_id
+                self.svc.request_ctx.completion_record = None
                 try:
                     with document_sources(self._image_access()):   # a document by URL or path follows the image rules
                         if path == "/v1/responses":
@@ -1023,14 +1052,21 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                             else:
                                 self._json(404, {"error": {"message": "not found"}})
                 finally:
+                    ctx = getattr(getattr(self, "svc", None), "request_ctx", None)
+                    comp_rec = getattr(ctx, "completion_record", None) if ctx is not None else None
+                    if ctx is not None:
+                        ctx.completion_record = None
+                        ctx.server_request_id = None
                     if (self.kc_decision is not None and getattr(shared, "kittycart", None) is not None
-                            and getattr(self, "svc", None) is not None and len(self.svc.history) > kc_hist0):
+                            and isinstance(comp_rec, dict)
+                            and comp_rec.get("server_request_id") == self.kc_server_request_id):
                         shared.kittycart.record_completion(
                             self.kc_decision,
-                            self.svc.history[-1],
+                            comp_rec,
                             self.kc_started_at or time.perf_counter(),
                             task_id=self.kc_task_id,
                             session_id=self.kc_session_id,
+                            projection_meta=self.kc_projection_meta,
                         )
             except EngineError as e:                         # the engine failed: not the request's fault
                 if path == "/v1/responses":

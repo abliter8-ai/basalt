@@ -614,8 +614,30 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                 yield "logprobs", item
         for ev in last_evs:
             yield "event", ev
-        if stops is not None and stops.hit is None and stops.held:
-            yield "event", Event("content", stops.flush())     # the held tail was not a stop string
+        flushed_stop = stops.flush() if (stops is not None and stops.hit is None and stops.held) else ""
+        if flushed_stop:
+            yield "event", Event("content", flushed_stop)     # the held tail was not a stop string
+        comp = getattr(self.request_ctx, "completion_record", None)
+        if isinstance(comp, dict) and comp.get("engine_started_unix_s") is not None:
+            flushed_fv = bool((flushed_stop or "").strip()) or any(
+                ev.kind == "content" and bool((ev.text or "").strip()) for ev in last_evs
+            )
+            flushed_ft = any(
+                ev.kind == "tool_call"
+                and getattr(ev, "call", None) is not None
+                and isinstance(getattr(ev.call, "arguments", None), dict)
+                for ev in last_evs
+            )
+            if (flushed_fv and comp.get("first_visible_ms") is None) or (
+                flushed_ft and comp.get("first_tool_ms") is None
+            ):
+                now_flush = time.time()
+                with self.status_lock:
+                    rel_ms = round((now_flush - comp["engine_started_unix_s"]) * 1000.0, 3)
+                    if flushed_fv and comp.get("first_visible_ms") is None:
+                        comp["first_visible_ms"] = rel_ms
+                    if flushed_ft and comp.get("first_tool_ms") is None:
+                        comp["first_tool_ms"] = rel_ms
         # prompt_tokens: the engine's count, now known; a text prompt's length before the engine reads it is an estimate
         done = {"finish": finish, "completion_tokens": n, "reused": (timings or {}).get("cache_n", 0),
                 "timings": timings, "reasoning_tokens": thinking_n, "prompt_tokens": len(ids)}

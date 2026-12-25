@@ -16,7 +16,8 @@ class ServiceFinish:
             self.status["queued"] -= 1
             self.waiting.pop(id(wait_key), None)
             st.update(busy=True, phase="reading the prompt", prompt_tokens=len(ids),
-                      generated=0, started=time.time(), first_token=None, tool=None, tail="",
+                      generated=0, started=time.time(), first_token=None, first_visible=None,
+                      first_tool_complete=None, tool=None, tail="",
                       path=path, prompt_ms=None, decode_ms=None, decoded=None, passes=None, windows=None,
                       window_tokens=None,
                       max_tokens=max_new, slot=None, reused=None, thread=threading.get_ident(),
@@ -109,11 +110,33 @@ class ServiceFinish:
             self.slot_last[st["slot"]] = {"ctx": seen + n, "offered": last.get("drafts_offered"),
                                           "accepted": last.get("drafts_accepted"), "at": time.time()}
         ft = st.get("first_token")
-        ttft = ft - st["started"] if ft and st.get("started") else None
+        fv = st.get("first_visible")
+        ftool = st.get("first_tool_complete")
+        started_s = st.get("started")
+        ttft = (ft - started_s) if ft is not None and started_s is not None else None
+        ttft_ms = round(ttft * 1000.0, 3) if ttft is not None else None
+        ttft_from_arrival_ms = (
+            round((ft - arrived) * 1000.0, 3) if ft is not None and arrived is not None else None
+        )
+        queue_ms = (
+            round((admitted - arrived) * 1000.0, 3)
+            if admitted is not None and arrived is not None and kv_refused != "admit"
+            else None
+        )
+        first_visible_ms = (
+            round((fv - started_s) * 1000.0, 3)
+            if fv is not None and started_s is not None
+            else None
+        )
+        first_tool_ms = (
+            round((ftool - started_s) * 1000.0, 3)
+            if ftool is not None and started_s is not None
+            else None
+        )
         now_done = time.time()
         account.prom.record(
             finish=finish,
-            ttft_s=(ft - arrived) if ft else None,
+            ttft_s=(ft - arrived) if ft is not None and arrived is not None else None,
             duration_s=now_done - arrived,
             decode_ms=last.get("decode_ms"), output_tokens=n,
             drafts_offered=last.get("drafts_offered"), drafts_accepted=last.get("drafts_accepted"),
@@ -122,10 +145,12 @@ class ServiceFinish:
         )
         windows, window_tokens = st.get("windows") or 0, st.get("window_tokens") or 0
         dl = window_tokens / windows if windows else None
-        self.history.append({
+        record = {
             **({"gpu": self.pool_gpu} if self.pool_gpu is not None else {}),
             "id": f"r_{account.requests_done:04d}", "path": path, "slot": self._slot_of(st),
-            "time": started, "duration_s": round(now_done - started, 1), "finish": finish,
+            "server_request_id": getattr(self.request_ctx, "server_request_id", None),
+            "time": started, "engine_started_unix_s": started_s, "arrived_unix_s": arrived,
+            "duration_s": round(now_done - started, 1), "finish": finish,
             "prompt_tokens": seen, "reused": last.get("reused"), "output_tokens": n,
             "prompt_ms": last.get("prompt_ms"),
             "decode_tok_s": round(last["generated"] / (last["decode_ms"] / 1000), 1)
@@ -133,8 +158,15 @@ class ServiceFinish:
             "hit_rate": hit_rate, "pcie_share": pcie_share, "ssd_share": ssd_share,
             "drafts_offered": last.get("drafts_offered"), "drafts_accepted": last.get("drafts_accepted"),
             "ttft_s": round(ttft, 2) if ttft is not None else None,
-            "draft_len": round(dl, 2) if dl is not None else None})
-        self._note_best(self.history[-1])
+            "ttft_ms": ttft_ms,
+            "ttft_from_arrival_ms": ttft_from_arrival_ms,
+            "queue_ms": queue_ms,
+            "first_visible_ms": first_visible_ms,
+            "first_tool_ms": first_tool_ms,
+            "draft_len": round(dl, 2) if dl is not None else None}
+        self.history.append(record)
+        self.request_ctx.completion_record = record
+        self._note_best(record)
         timings = None
         fresh = getattr(self.engine, "last", None)
         if fresh is not None and fresh is not before:      # a DONE line arrived for this request

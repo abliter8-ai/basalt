@@ -373,6 +373,7 @@ class ServicePrompt:
         return ids, self.thinking_on(kwargs, force), max_new
 
     def _note(self, n, evs, st=None, rate=None):
+        now = time.time()
         with self.status_lock:
             s = self.status if st is None else st
             s["generated"] = n
@@ -380,7 +381,7 @@ class ServicePrompt:
             if run_windows is not None:                  # the run in progress: its windows are known at its end
                 s["run_windows"], s["run_tokens"] = run_windows()
             if s.get("first_token") is None:
-                s["first_token"] = time.time()
+                s["first_token"] = now
                 # the read time as the engine's last progress line has it; its DONE line gives the exact one later
                 progress = getattr(self.engine, "prompt_progress", None)
                 pp = (progress() or {}) if callable(progress) else {}
@@ -389,16 +390,22 @@ class ServicePrompt:
                 # the reused prefix as the engine's RESUME line said it, until its DONE line gives it
                 if s.get("reused") is None and isinstance(pp.get("cache"), int):
                     s["reused"] = min(pp["cache"], int(s.get("prompt_tokens") or pp["cache"]))
-            (self.rate if rate is None else rate).append((time.time(), n))   # live rate window
+            (self.rate if rate is None else rate).append((now, n))   # live rate window
             for ev in evs:
                 if ev.kind == "reasoning":
                     s["phase"] = "thinking"
                 elif ev.kind == "content":
                     s["phase"] = "answering"
+                    if s.get("first_visible") is None and (ev.text or "").strip():
+                        s["first_visible"] = now
                 elif ev.kind == "tool_start":
                     s["phase"], s["tool"] = f"writing a tool call: {ev.call.name}", ev.call.name
                 elif ev.kind == "tool_call":
                     s["phase"] = "tool call complete"
+                    call = getattr(ev, "call", None)
+                    if (s.get("first_tool_complete") is None and call is not None
+                            and isinstance(getattr(call, "arguments", None), dict)):
+                        s["first_tool_complete"] = now
                 s["tail"] = ((s.get("tail") or "") + (ev.text or ""))[-600:]
 
     def _slot_of(self, st) -> int | None:
