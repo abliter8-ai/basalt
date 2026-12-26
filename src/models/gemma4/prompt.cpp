@@ -1,5 +1,6 @@
 // src/models/gemma4/prompt.cpp - the prompt path of a Gemma 4 session (prompt.hpp).
 #include "models/gemma4/prompt.hpp"
+#include "basalt/kernels/fitq2_dense.hpp"
 
 #include "basalt/model/beside.hpp"
 
@@ -266,10 +267,17 @@ void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<Seg
         const LayerShape& s = w.sh;
         const int64_t qd = (int64_t) s.n_head * s.hd, kd = (int64_t) s.n_kv * s.hd;
         // attention
-        fp8::rms_norm_quantize(x_, w.attn_norm, eps, rows, E, act_, nullptr, st);
-        const fp8::Segment qkv[3] = {{w.q.w, w.q.rows, w.q.scale, q_, qd}, {w.k.w, w.k.rows, w.k.scale, k_, kd},
-                                     {w.v.w, w.v.rows, w.v.scale, v_, kd}};
-        fp8::gemm_segmented(qkv, s.one ? 2 : 3, E, act_, rows, fp8::Epilogue::Store, st);
+        if (w.q.fitq2_type) {
+            bk::rms_norm_rows(x_, w.attn_norm, rows, E, eps, xn_, st);
+            bk::fitq2_dense::gemm_f32(w.q.w, w.q.fitq2_type, w.q.rows, E, xn_, rows, q_, st, 1);
+            bk::fitq2_dense::gemm_f32(w.k.w, w.k.fitq2_type, w.k.rows, E, xn_, rows, k_, st, 1);
+            if (!s.one) bk::fitq2_dense::gemm_f32(w.v.w, w.v.fitq2_type, w.v.rows, E, xn_, rows, v_, st, 1);
+        } else {
+            fp8::rms_norm_quantize(x_, w.attn_norm, eps, rows, E, act_, nullptr, st);
+            const fp8::Segment qkv[3] = {{w.q.w, w.q.rows, w.q.scale, q_, qd}, {w.k.w, w.k.rows, w.k.scale, k_, kd},
+                                         {w.v.w, w.v.rows, w.v.scale, v_, kd}};
+            fp8::gemm_segmented(qkv, s.one ? 2 : 3, E, act_, rows, fp8::Epilogue::Store, st);
+        }
         Prep p;
         p.q = q_, p.k = k_, p.v = v_, p.ldq = qd, p.ldk = kd, p.ldv = kd, p.pos = pos;
         p.q_norm = w.q_norm, p.k_norm = w.k_norm, p.rope = w.rope, p.eps = eps, p.sh = s, p.kv_type = m.kv_type();
@@ -288,11 +296,21 @@ void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<Seg
         }
         a.out = q_;   // the projections are spent
         attn_prompt(a, rows, st);
-        fp8::quantize(q_, rows, qd, qd, act_, st);
-        fp8::gemm(w.o.w, E, qd, w.o.scale, act_, rows, tmp_, E, fp8::Epilogue::Store, st);
+        if (w.o.fitq2_type) {
+            bk::fitq2_dense::gemm_f32(w.o.w, w.o.fitq2_type, E, qd, q_, rows, tmp_, st, 1);
+        } else {
+            fp8::quantize(q_, rows, qd, qd, act_, st);
+            fp8::gemm(w.o.w, E, qd, w.o.scale, act_, rows, tmp_, E, fp8::Epilogue::Store, st);
+        }
         add_norm(x_, tmp_, w.post_attn, eps, rows, E, st);
         // the MLP
-        if (m.mlp_nvfp4()) {
+        if (w.gate.fitq2_type) {
+            bk::rms_norm_rows(x_, w.ffn_norm, rows, E, eps, xn_, st);
+            bk::fitq2_dense::gemm_f32(w.gate.w, w.gate.fitq2_type, w.gate.rows, E, xn_, rows, g_, st, 1);
+            bk::fitq2_dense::gemm_f32(w.up.w, w.up.fitq2_type, w.up.rows, E, xn_, rows, u_, st, 1);
+            gelu_mul(g_, u_, rows, g.n_ff, F, F, g_, st);
+            bk::fitq2_dense::gemm_f32(w.down.w, w.down.fitq2_type, E, F, g_, rows, mlp_, st, 1);
+        } else if (m.mlp_nvfp4()) {
             fp4d::rms_norm_quantize(x_, w.ffn_norm, eps, rows, E, a4m_, gsm_, nullptr, st);
             fp4d::product(w.gate.w, w.gate.scale, F, E, a4m_, gsm_, rows, g_, F, false, st);
             fp4d::product(w.up.w, w.up.scale, F, E, a4m_, gsm_, rows, u_, F, false, st);

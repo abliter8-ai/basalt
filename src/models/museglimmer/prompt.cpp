@@ -3,7 +3,9 @@
 
 #include "basalt/core/on_device.hpp"
 #include "basalt/model/beside.hpp"
+#include "basalt/kernels/fitq2_dense.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
+#include "basalt/kernels/row_norm.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
 #include "models/museglimmer/model.hpp"
@@ -39,7 +41,8 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter) {
     const size_t C = kChunk, E = (size_t) g.n_embd, qd = (size_t) g.n_head * g.hd, kd = (size_t) g.n_kv * g.hd, F = (size_t) g.n_ff;
     const bool use_draft = drafter && g.draft.layers > 0;
     io_ = c.take<int32_t>(2 * C);
-    x_ = c.take<float>(C * E), tmp_ = c.take<float>(C * E), mlp_ = c.take<float>(C * E);
+    x_ = c.take<float>(C * E), tmp_ = c.take<float>(C * E), mlp_ = c.take<float>(C * E), xn_ = c.take<float>(C * E);
+    fg_ = c.take<float>(C * F), fu_ = c.take<float>(C * F);
     qg_ = c.take<float>(C * (2 * qd + 2 * kd)), qp_ = c.take<float>(C * qd), att_ = c.take<float>(C * qd);
     a4_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) std::max(E, qd))), a4d_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) F));
     gs_ = c.take<float>(C), gsd_ = c.take<float>(C);
@@ -201,8 +204,12 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
     const Geometry& g = m.geo();
     const int E = g.n_embd;
     const int64_t qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd, QG = 2 * qd + 2 * kd, F = g.n_ff;
+    const bool use_fitq2 = m.is_fitq2();
     // a layer's attention input, its norm on the card of the layer before (model.cpp): the next layer's at a layer's end
-    const auto attn_input = [&](int l) { fp4d::rms_norm_quantize(x_, m.layer(l).attn_norm, g.rms_eps, rows, E, a4_, gs_, nullptr, st); };
+    const auto attn_input = [&](int l) {
+        if (use_fitq2) bk::rms_norm_rows(x_, m.layer(l).attn_norm, rows, E, g.rms_eps, xn_, st);
+        else fp4d::rms_norm_quantize(x_, m.layer(l).attn_norm, g.rms_eps, rows, E, a4_, gs_, nullptr, st);
+    };
     if (l0 == 0) attn_input(0);
     constexpr int kSlice = 4;
     for (int l = l0; l < l1; ++l) {
@@ -213,27 +220,52 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         }
         const LayerWeights& w = m.layer(l);
         const LayerShape& s = w.sh;
-        // the attention's products W4A4: their inputs (the normed residual, from the layer before; the gated attention)
-        // rounded to NVFP4 with per-token scales
-        fp4d::product(w.qgkv.w, w.qgkv.scale, QG, E, a4_, gs_, rows, qg_, QG, false, st);
+        float *pq, *pg, *pk, *pv;
+        int64_t ldq, ldg, ldk, ldv;
+        if (w.q.fitq2_type) {
+            pq = qg_;
+            pg = pq + (size_t) rows * qd;
+            pk = pg + (size_t) rows * qd;
+            pv = pk + (size_t) rows * kd;
+            ldq = ldg = qd;
+            ldk = ldv = kd;
+            bk::fitq2_dense::gemm_f32(w.q.w, w.q.fitq2_type, qd, E, xn_, rows, pq, st, 1);
+            bk::fitq2_dense::gemm_f32(w.agate.w, w.agate.fitq2_type, qd, E, xn_, rows, pg, st, 1);
+            bk::fitq2_dense::gemm_f32(w.k.w, w.k.fitq2_type, kd, E, xn_, rows, pk, st, 1);
+            bk::fitq2_dense::gemm_f32(w.v.w, w.v.fitq2_type, kd, E, xn_, rows, pv, st, 1);
+        } else {
+            fp4d::product(w.qgkv.w, w.qgkv.scale, QG, E, a4_, gs_, rows, qg_, QG, false, st);
+            pq = qg_, pg = qg_ + qd, pk = qg_ + 2 * qd, pv = qg_ + 2 * qd + kd;
+            ldq = ldg = ldk = ldv = QG;
+        }
         Prep p;
-        p.q = qg_, p.k = qg_ + 2 * qd, p.v = qg_ + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG, p.pos = pos;
+        p.q = pq, p.k = pk, p.v = pv, p.ldq = ldq, p.ldk = ldk, p.ldv = ldv, p.pos = pos;
         p.q_scale = g.q_scale / std::sqrt((float) g.hd), p.rope = w.rope, p.eps = g.rms_eps, p.sh = s, p.kv_type = m.layer_kv_type(l);
         p.q_out = qp_;
         p.kv.c[0] = caches[(size_t) l];
         attn_prep(p, rows, st);
         AttnPrompt a;
-        a.q = qp_, a.pos0 = pos0, a.gate = qg_ + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m.layer_kv_type(l), a.kv = caches[(size_t) l];
+        a.q = qp_, a.pos0 = pos0, a.gate = pg, a.ld_gate = ldg, a.sh = s, a.kv_type = m.layer_kv_type(l), a.kv = caches[(size_t) l];
         a.out = att_;
         attn_prompt(a, rows, st);
-        fp4d::quantize(att_, rows, qd, qd, a4_, gs_, st);
-        fp4d::product(w.o.w, w.o.scale, E, qd, a4_, gs_, rows, tmp_, E, false, st);
+        if (w.o.fitq2_type) {
+            bk::fitq2_dense::gemm_f32(w.o.w, w.o.fitq2_type, E, qd, att_, rows, tmp_, st, 1);
+        } else {
+            fp4d::quantize(att_, rows, qd, qd, a4_, gs_, st);
+            fp4d::product(w.o.w, w.o.scale, E, qd, a4_, gs_, rows, tmp_, E, false, st);
+        }
         add_norm(x_, tmp_, w.post_attn, g.post_eps, rows, E, st);
-        // the MLP W4A4 as the release's recipe runs it: its input and the SwiGLU rounded to NVFP4 with the release's
-        // static activation scales, gate and up in one product, their SwiGLU in fp32 rounded once
-        fp4d::rms_norm_quantize_static(x_, w.ffn_norm, g.rms_eps, rows, E, w.in_gate_up, a4_, gs_, st);
-        fp4d::swiglu_quantize_static(w.gate.w, w.up.w, w.gate.scale, w.up.scale, F, E, a4_, gs_, rows, w.in_down, a4d_, gsd_, st);
-        fp4d::product(w.down.w, w.down.scale, E, F, a4d_, gsd_, rows, mlp_, E, false, st);
+        if (w.gate.fitq2_type) {
+            bk::rms_norm_rows(x_, w.ffn_norm, rows, E, g.rms_eps, xn_, st);
+            bk::fitq2_dense::gemm_f32(w.gate.w, w.gate.fitq2_type, F, E, xn_, rows, fg_, st, 1);
+            bk::fitq2_dense::gemm_f32(w.up.w, w.up.fitq2_type, F, E, xn_, rows, fu_, st, 1);
+            swiglu_f32(fg_, fu_, fg_, (int64_t) rows * F, st);
+            bk::fitq2_dense::gemm_f32(w.down.w, w.down.fitq2_type, E, F, fg_, rows, mlp_, st, 1);
+        } else {
+            fp4d::rms_norm_quantize_static(x_, w.ffn_norm, g.rms_eps, rows, E, w.in_gate_up, a4_, gs_, st);
+            fp4d::swiglu_quantize_static(w.gate.w, w.up.w, w.gate.scale, w.up.scale, F, E, a4_, gs_, rows, w.in_down, a4d_, gsd_, st);
+            fp4d::product(w.down.w, w.down.scale, E, F, a4d_, gsd_, rows, mlp_, E, false, st);
+        }
         FfnEnd fe;
         fe.x = x_, fe.mlp = mlp_, fe.n_post = w.post_ffw, fe.eps_post = g.post_eps, fe.eps = g.rms_eps;
         ffn_end(fe, rows, E, st);

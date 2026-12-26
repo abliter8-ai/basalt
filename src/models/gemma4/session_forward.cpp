@@ -1,6 +1,8 @@
 // src/models/gemma4/session_forward.cpp - a Gemma 4 session's forward: a call's staging, the window's graph, the layers'
 // body, the drafter's chain and the draw.
 #include "models/gemma4/session_internal.hpp"
+#include "basalt/kernels/fitq2_dense.hpp"
+#include "basalt/kernels/elementwise.hpp"
 
 #include "basalt/core/device_take.hpp"
 
@@ -131,7 +133,12 @@ void Session::body(int rows, int head, int64_t full_keys, float* logits, float* 
         const LayerWeights& w = m_.layer(l);
         const LayerShape& s = w.sh;
         const int64_t qd = (int64_t) s.n_head * s.hd, kd = (int64_t) s.n_kv * s.hd;
-        {
+        if (w.q.fitq2_type) {
+            bk::rms_norm_rows(x.x, w.attn_norm, rows, E, g_.rms_eps, x.xn, stream_);
+            bk::fitq2_dense::gemm_f32(w.q.w, w.q.fitq2_type, w.q.rows, E, x.xn, rows, x.q, stream_);
+            bk::fitq2_dense::gemm_f32(w.k.w, w.k.fitq2_type, w.k.rows, E, x.xn, rows, x.k, stream_);
+            if (!s.one) bk::fitq2_dense::gemm_f32(w.v.w, w.v.fitq2_type, w.v.rows, E, x.xn, rows, x.v, stream_);
+        } else {
             wg::Call c;
             c.fmt = wg::Format::F8;
             c.K = E;
@@ -160,21 +167,33 @@ void Session::body(int rows, int head, int64_t full_keys, float* logits, float* 
         a.scratch = x.attn_scr;
         a.act = x.act;
         attn_rows(a, qd, rows);
-        product(w.o, x.tmp, E, rows);
+        if (w.o.fitq2_type) {
+            bk::fitq2_dense::gemm_bf16_f32(w.o.w, w.o.fitq2_type, E, qd, (const uint16_t*) x.act, rows, x.tmp, stream_);
+        } else {
+            product(w.o, x.tmp, E, rows);
+        }
         // the MLP
         add_norm(x.x, x.tmp, w.post_attn, g_.rms_eps, rows, E, stream_);
-        wg::norm_pack(x.x, w.ffn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
-        {
-            wg::Call c;
-            c.fmt = w.gate.fmt;
-            c.K = E;
-            c.m[0] = {w.gate.w, w.gate.rows, w.gate.scale, x.g, F};
-            c.m[1] = {w.up.w, w.up.rows, w.up.scale, x.u, F};
-            c.n = 2;
-            wg::gemm(c, x.act, rows, x.ws, stream_);
+        if (w.gate.fitq2_type) {
+            bk::rms_norm_rows(x.x, w.ffn_norm, rows, E, g_.rms_eps, x.xn, stream_);
+            bk::fitq2_dense::gemm_f32(w.gate.w, w.gate.fitq2_type, w.gate.rows, E, x.xn, rows, x.g, stream_);
+            bk::fitq2_dense::gemm_f32(w.up.w, w.up.fitq2_type, w.up.rows, E, x.xn, rows, x.u, stream_);
+            gelu_mul(x.g, x.u, rows, g_.n_ff, F, F, x.g, stream_);
+            bk::fitq2_dense::gemm_f32(w.down.w, w.down.fitq2_type, E, F, x.g, rows, x.mlp, stream_);
+        } else {
+            wg::norm_pack(x.x, w.ffn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
+            {
+                wg::Call c;
+                c.fmt = w.gate.fmt;
+                c.K = E;
+                c.m[0] = {w.gate.w, w.gate.rows, w.gate.scale, x.g, F};
+                c.m[1] = {w.up.w, w.up.rows, w.up.scale, x.u, F};
+                c.n = 2;
+                wg::gemm(c, x.act, rows, x.ws, stream_);
+            }
+            gelu_pack(x.g, x.u, rows, g_.n_ff, F, F, x.act, stream_);
+            product(w.down, x.mlp, E, rows);
         }
-        gelu_pack(x.g, x.u, rows, g_.n_ff, F, F, x.act, stream_);
-        product(w.down, x.mlp, E, rows);
         FfnEnd fe;
         fe.x = x.x, fe.mlp = x.mlp, fe.n_post = w.post_ffw, fe.scalar = w.scalar, fe.eps = g_.rms_eps;
         if (g_.moe()) {   // the router reads the residual unweighted-normed; the experts its pre_ffw2 norm
@@ -203,16 +222,20 @@ void Session::body(int rows, int head, int64_t full_keys, float* logits, float* 
     }
     if (tap) cudaMemcpyAsync(tap, x.xn, (size_t) rows * E * 4, cudaMemcpyDeviceToDevice, stream_);
     if (head <= 0) return;
-    wg::pack(x.xn + (size_t) (rows - head) * E, E, E, head, x.act, stream_);
     {
         const Mat& hm = m_.head();
-        wg::Call c;
-        c.fmt = wg::Format::F8;
-        c.K = hm.K;
-        c.m[0] = {hm.w, hm.rows, nullptr, logits, (int64_t) g_.n_vocab};
-        c.m[0].row_scales = hm.scale;
-        c.n = 1;
-        wg::gemm(c, x.act, head, x.ws, stream_);
+        if (hm.fitq2_type) {
+            bk::fitq2_dense::gemm_f32(hm.w, hm.fitq2_type, hm.rows, hm.K, x.xn + (size_t) (rows - head) * E, head, logits, stream_);
+        } else {
+            wg::pack(x.xn + (size_t) (rows - head) * E, E, E, head, x.act, stream_);
+            wg::Call c;
+            c.fmt = wg::Format::F8;
+            c.K = hm.K;
+            c.m[0] = {hm.w, hm.rows, nullptr, logits, (int64_t) g_.n_vocab};
+            c.m[0].row_scales = hm.scale;
+            c.n = 1;
+            wg::gemm(c, x.act, head, x.ws, stream_);
+        }
     }
     softcap(logits, (int64_t) head * g_.n_vocab, g_.softcap, stream_);
 }
