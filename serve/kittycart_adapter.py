@@ -14,7 +14,6 @@ import glob
 import json
 import os
 import platform
-import re
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -237,118 +236,6 @@ def _extract_user_text(messages: Sequence[Dict[str, Any]]) -> str:
             if parts:
                 return " ".join(parts)
     return ""
-
-
-_VOLATILE_TAG_PATTERNS = tuple(
-    re.compile(rf"<{tag}\b[^>]*>.*?</{tag}>\s*", re.IGNORECASE | re.DOTALL)
-    for tag in (
-        "kittycart_verified_reference",
-        "kittycart_private_overlay",
-        "kittycart_active_feel",
-        "kittycart_fetched_cards",
-        "kittycart_guided_lookup",
-    )
-)
-_REF_FOOTER_RE = re.compile(
-    r"The top matching Type-1 records from any subsystem map above are already attached inside "
-    r"<kittycart_verified_reference>.*?explicitly provided in the request\.\s*",
-    re.IGNORECASE | re.DOTALL,
-)
-
-
-def _strip_prior_turn_kittycart_tags(text: str) -> str:
-    if "<kittycart_" not in text:
-        return text
-    out = text
-    for pat in _VOLATILE_TAG_PATTERNS:
-        out = pat.sub("", out)
-    out = _REF_FOOTER_RE.sub("", out)
-    return out.lstrip("\r\n")
-
-
-def inject_split_context_into_messages(
-    messages: List[Dict[str, Any]],
-    system_prefix_block: str,
-    turn_context_block: str,
-    legacy_context_block: str = "",
-) -> None:
-    """Engine-agnostic split-turn injector preserving caller system prompt + Type-2 Map prefix at message 0.
-
-    1. Strips stale echoed volatile kittyCart blocks from prior user turns.
-    2. Appends immutable `system_prefix_block` (Type-2 Map / Personal prefix) AFTER caller's `system`
-       prompt (preserving `TextParts`) so shared root/prefix KV checkpoints survive across different
-       questions in the same domain.
-    3. Prepends volatile `turn_context_block` (Type-1 cards / Type-3 feel / private overlay) onto the
-       latest `user` turn strictly after the system/prefix boundary.
-    """
-    sys_blk = (system_prefix_block or "").strip()
-    turn_blk = (turn_context_block or "").strip()
-    if not sys_blk and not turn_blk:
-        inject_context_into_messages(messages, legacy_context_block)
-        return
-
-    # 1. Strip echoed volatile tags from prior user turns
-    user_indices = [i for i, m in enumerate(messages) if m.get("role") == "user"]
-    if len(user_indices) > 1:
-        for idx in user_indices[:-1]:
-            c = messages[idx].get("content")
-            if isinstance(c, str) and "<kittycart_" in c:
-                messages[idx]["content"] = _strip_prior_turn_kittycart_tags(c)
-            elif isinstance(c, list):
-                for part in c:
-                    if isinstance(part, dict) and isinstance(part.get("text"), str) and "<kittycart_" in part["text"]:
-                        part["text"] = _strip_prior_turn_kittycart_tags(part["text"])
-
-    # 2. Append immutable system_prefix_block AFTER caller system prompt (preserving TextParts)
-    if sys_blk:
-        if messages and messages[0].get("role") == "system":
-            existing = messages[0].get("content")
-            if existing is None or existing == "":
-                messages[0]["content"] = sys_blk
-            elif isinstance(existing, str):
-                if sys_blk not in existing:
-                    sep = "" if existing.endswith("\n") else "\n\n"
-                    parts = getattr(existing, "parts", None)
-                    if parts:
-                        try:
-                            from serve.frontend import TextParts
-                            messages[0]["content"] = TextParts([*parts, sep + sys_blk])
-                        except Exception:
-                            messages[0]["content"] = existing + sep + sys_blk
-                    else:
-                        messages[0]["content"] = existing + sep + sys_blk
-            elif isinstance(existing, list):
-                already = any(
-                    isinstance(p, dict) and isinstance(p.get("text"), str) and sys_blk in p["text"]
-                    for p in existing
-                )
-                if not already:
-                    existing.append({"type": "text", "text": "\n\n" + sys_blk})
-        else:
-            messages.insert(0, {"role": "system", "content": sys_blk})
-
-    # 3. Prepend volatile turn_context_block onto the latest user turn
-    if turn_blk:
-        active_user_idx = next((i for i in range(len(messages) - 1, -1, -1) if messages[i].get("role") == "user"), None)
-        if active_user_idx is not None:
-            existing = messages[active_user_idx].get("content")
-            if existing is None or existing == "":
-                messages[active_user_idx]["content"] = turn_blk
-            elif isinstance(existing, str):
-                clean = _strip_prior_turn_kittycart_tags(existing)
-                parts = getattr(existing, "parts", None)
-                if parts and "<kittycart_" not in existing:
-                    try:
-                        from serve.frontend import TextParts
-                        messages[active_user_idx]["content"] = TextParts([turn_blk + "\n\n", *parts])
-                    except Exception:
-                        messages[active_user_idx]["content"] = f"{turn_blk}\n\n{clean}" if clean else turn_blk
-                else:
-                    messages[active_user_idx]["content"] = f"{turn_blk}\n\n{clean}" if clean else turn_blk
-            elif isinstance(existing, list):
-                existing.insert(0, {"type": "text", "text": turn_blk + "\n\n"})
-        else:
-            inject_context_into_messages(messages, turn_blk)
 
 
 def inject_context_into_messages(messages: List[Dict[str, Any]], block: str) -> None:
@@ -635,12 +522,6 @@ class KittyCartAdapter:
             h["X-KittyCart-Map-Id"] = str(dec["map_id"])
         return h
 
-    @staticmethod
-    def _coerce_num(val: Any) -> Optional[float]:
-        if isinstance(val, (int, float)) and not isinstance(val, bool):
-            return float(val)
-        return None
-
     def record_completion(
         self,
         dec: Dict[str, Any],
@@ -649,7 +530,6 @@ class KittyCartAdapter:
         *,
         task_id: Optional[str] = None,
         session_id: Optional[str] = None,
-        projection_meta: Optional[Dict[str, Any]] = None,
     ) -> None:
         if not dec:
             return
@@ -659,32 +539,18 @@ class KittyCartAdapter:
         has_reused = "reused" in hist and hist.get("reused") is not None
         cached = int(hist.get("reused") or 0)
         completion = int(hist.get("output_tokens") or 0)
-        raw_pm = self._coerce_num(hist.get("prompt_ms"))
-        measured_prefill_ms = round(raw_pm, 2) if raw_pm is not None else None
-        raw_ttft_ms = self._coerce_num(hist.get("ttft_ms"))
-        if raw_ttft_ms is not None:
-            ttft_ms = round(raw_ttft_ms, 3)
-        else:
-            raw_ttft_s = self._coerce_num(hist.get("ttft_s"))
-            ttft_ms = round(raw_ttft_s * 1000.0, 3) if raw_ttft_s is not None else None
-        raw_arrival = self._coerce_num(hist.get("ttft_from_arrival_ms"))
-        ttft_from_arrival_ms = round(raw_arrival, 3) if raw_arrival is not None else None
-        raw_fv = self._coerce_num(hist.get("first_visible_ms"))
-        first_visible_ms = round(raw_fv, 3) if raw_fv is not None else None
-        raw_ftool = self._coerce_num(hist.get("first_tool_ms"))
-        first_tool_ms = round(raw_ftool, 3) if raw_ftool is not None else None
-        raw_q = self._coerce_num(hist.get("queue_ms"))
-        queue_ms = round(raw_q, 3) if raw_q is not None else None
-        ssd_share = self._coerce_num(hist.get("ssd_share"))
-        pcie_share = self._coerce_num(hist.get("pcie_share"))
-        hit_rate = self._coerce_num(hist.get("hit_rate"))
-        pm_dict = dict(projection_meta) if isinstance(projection_meta, dict) else None
-        projection_applied = (
-            bool(pm_dict.get("projection_applied"))
-            if pm_dict is not None and pm_dict.get("projection_applied") is not None
+        raw_pm = hist.get("prompt_ms")
+        measured_prefill_ms = (
+            round(float(raw_pm), 2)
+            if isinstance(raw_pm, (int, float)) and not isinstance(raw_pm, bool)
             else None
         )
-        projection_source = str(pm_dict["projection_source"]) if pm_dict and pm_dict.get("projection_source") else None
+        raw_ttft = hist.get("ttft_ms")
+        ttft_ms = (
+            round(float(raw_ttft), 2)
+            if isinstance(raw_ttft, (int, float)) and not isinstance(raw_ttft, bool)
+            else None
+        )
         card_versions: Dict[str, str] = {}
         for h in dec.get("hits") or []:
             rid = h.get("record_id")
@@ -699,10 +565,7 @@ class KittyCartAdapter:
             "tenant_key": dec.get("tenant_key") or "public",
             "task_id": task_id,
             "session_id": session_id,
-            "server_request_id": hist.get("server_request_id"),
-            "finish": hist.get("finish"),
             "engine_id": "basalt",
-            "model_id": (pm_dict.get("requested_model") if pm_dict else None) or hist.get("model"),
             "capabilities_mode": self._position_mode,
             "mode": dec.get("mode") or self.default_mode,
             "effective_mode": dec.get("effective_mode") or self.default_mode,
@@ -725,29 +588,14 @@ class KittyCartAdapter:
             "prefill_tokens": prefill,
             "prefix_cached_tokens": cached,
             "completion_tokens": completion,
-            "first_server_tok_ms": float(ttft_ms) if ttft_ms is not None else 0.0,
-            "first_visible_tok_ms": float(first_visible_ms) if first_visible_ms is not None else 0.0,
             "measured_prefill_ms": measured_prefill_ms,
             "ttft_ms": ttft_ms,
-            "ttft_from_arrival_ms": ttft_from_arrival_ms,
-            "first_visible_ms": first_visible_ms,
-            "first_tool_ms": first_tool_ms,
-            "queue_ms": queue_ms,
-            "ssd_share": round(ssd_share, 4) if ssd_share is not None else None,
-            "pcie_share": round(pcie_share, 4) if pcie_share is not None else None,
-            "hit_rate": round(hit_rate, 4) if hit_rate is not None else None,
-            "projection_applied": projection_applied,
-            "projection_source": projection_source,
-            "projection_meta": pm_dict,
             "completion_ms": elapsed_ms,
             "metric_availability": {
                 "prefill_ms": measured_prefill_ms is not None,
                 "ttft_ms": ttft_ms is not None,
-                "first_visible_ms": first_visible_ms is not None,
-                "first_tool_ms": first_tool_ms is not None,
                 "completion_ms": True,
                 "cached_tokens": has_reused,
-                "ssd_share": ssd_share is not None,
             },
             "total_ms": elapsed_ms,
         }

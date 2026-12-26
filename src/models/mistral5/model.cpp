@@ -1,3 +1,4 @@
+#include "models/mistral5/fitq2_dispatch.hpp"
 // src/models/mistral5/model.cpp - loads a Mistral 5 pack: the dense weights to the main card, the embedding to mapped host
 // memory, the context sized from what they leave, then the routed experts to core::ExpertTier, which keeps on the card as
 // many as the rest of it holds and the others in RAM.
@@ -375,6 +376,18 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         desc_.expert_gate_up_type.push_back(e.gu_type);
         desc_.expert_down_type.push_back(e.d_type);
         Rates& rates = rates_.emplace_back();
+        if (basalt_fitq2::fitq2_supported(e.gu_type)) {
+            pack_.geo.exl3 = true;  // share staging and scratch allocation for trellis experts
+            std::vector<basalt_fitq2::Fitq2GatelessDesc> descs;
+            for (int i = 0; i < g.n_expert; ++i)
+                descs.push_back(basalt_fitq2::make_gateless_desc(e.gu_type_of(i), e.d_type_of(i), g.n_latent, g.n_ff_exp));
+            const size_t size = descs.size() * sizeof(descs.front());
+            auto* data = device_buf(size);
+            if (!data || cudaMemcpy(data, descs.data(), size, cudaMemcpyHostToDevice) != cudaSuccess)
+                return fail("cannot upload FITQ2 expert descriptors");
+            rates.fitq2_descs = data;
+            continue;
+        }
         if (!basalt::kernels::cpu::exl3_supported(e.gu_type)) continue;
         pack_.geo.exl3 = true;
         // Keep groups indexed by expert, even when empty. Graph replay can change routes without rebuilding buckets.

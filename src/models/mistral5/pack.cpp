@@ -1,6 +1,7 @@
 // src/models/mistral5/pack.cpp - reads the Mistral 5 pack's meta section.
 #include "models/mistral5/pack.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
+#include "basalt/kernels/cpu/fitq2_cpu.hpp"
 
 #include "basalt/model/pack_json.hpp"
 
@@ -17,6 +18,8 @@ using namespace basalt::model::pack_json;
 constexpr int kTypeMxfp4 = 39;
 
 uint64_t expert_blob_bytes(int gu, int dt, int n_in, int n_out) {
+    if (kernels::cpu::fitq2_supported(gu) && kernels::cpu::fitq2_supported(dt))
+        return kernels::cpu::fitq2_gateless_blob_bytes(gu, dt, n_in, n_out);
     if (gu == kTypeMxfp4 && dt == kTypeMxfp4)
         return (uint64_t) n_out * (n_in / 32) * 17 + (uint64_t) n_in * (n_out / 32) * 17;
     using namespace basalt::kernels::cpu;
@@ -158,7 +161,13 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     p.experts_range = p.file.range("experts");
     std::vector<uint8_t> text;
     if (!p.file.read("experts.layout", text, err)) return false;
-    return parse_experts(std::string(text.begin(), text.end()), p, err);
+    if (!parse_experts(std::string(text.begin(), text.end()), p, err)) return false;
+    if (!p.experts.empty()) {
+        p.geo.expert_gu_type = p.experts.front().gu_type;
+        p.geo.expert_d_type = p.experts.front().d_type;
+        p.geo.expert_up_type = p.experts.front().has_per_expert() ? p.experts.front().expert_up_type.front() : p.experts.front().gu_type;
+    }
+    return true;
 }
 
 bool parse_experts(const std::string& layout, Pack& p, std::string& err) {

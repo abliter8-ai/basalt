@@ -101,6 +101,7 @@ public:
     model::PeerHooks* peer() const override;
 
     struct Rates {
+        const void* fitq2_descs = nullptr;
         std::vector<basalt::kernels::Exl3RateBucket> up, down;
         const int32_t* table = nullptr;   // device [n_groups | up indices | down indices | vec offsets | down offsets]
         const basalt::kernels::Exl3GatelessDesc* descs = nullptr;   // device [n_expert] descriptors for compacted decode

@@ -17,12 +17,15 @@
 #include "models/inkling2/spill.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 
 namespace basalt::models::inkling2 {
 
 uint64_t driver_floor() { return (platform::gpu_memory_pages() ? 256 : 128) * kMiB; }
 
 bool trunk_bf16(const Pack& pack) {
+    const char* env = std::getenv("BASALT_INKLING2_BF16_TRUNK");
+    if (!env || env[0] == '\0' || env[0] == '0') return false;
     const TensorRef* probe = pack.find("blk.0.attn_q.weight");
     return probe != nullptr && probe->type == kTypeBF16;
 }

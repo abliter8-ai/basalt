@@ -99,8 +99,7 @@ class ServiceRaw:
                         self.ensure_loaded()
                     with self.status_lock:
                         st.update(busy=True, phase="reading the prompt", prompt_tokens=len(ids), generated=0,
-                                  started=time.time(), first_token=None, first_visible=None,
-                                  first_tool_complete=None, tool=None, tail="", max_tokens=max_new,
+                                  started=time.time(), first_token=None, tool=None, tail="", max_tokens=max_new,
                                   slot=None, reused=None, thread=threading.get_ident(), api="completions",
                                   model=self.model)
                         if par:
@@ -245,16 +244,7 @@ class ServiceRaw:
             if emb:
                 Path(emb).unlink(missing_ok=True)
         if stops is not None and stops.hit is None and stops.held:
-            flushed = stops.flush()
-            if (flushed or "").strip():
-                comp = getattr(self.request_ctx, "completion_record", None)
-                if (isinstance(comp, dict) and comp.get("first_visible_ms") is None
-                        and comp.get("engine_started_unix_s") is not None):
-                    with self.status_lock:
-                        comp["first_visible_ms"] = round(
-                            (time.time() - comp["engine_started_unix_s"]) * 1000.0, 3
-                        )
-            yield "piece", flushed                # the held tail was not a stop string
+            yield "piece", stops.flush()                # the held tail was not a stop string
         done = {"finish": finish, "completion_tokens": n, "reused": (timings or {}).get("cache_n", 0),
                 "timings": timings, "prompt_tokens": len(ids)}
         if stops is not None and stops.hit is not None:
@@ -268,7 +258,5 @@ class ServiceRaw:
             st.update(generated=n, phase="answering", tail=(st.get("tail", "") + piece)[-40:])
             if st.get("first_token") is None:
                 st["first_token"] = now
-            if st.get("first_visible") is None and (piece or "").strip():
-                st["first_visible"] = now
             if par:
                 rate.append((now, n))

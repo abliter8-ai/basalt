@@ -4,6 +4,7 @@
 
 #include "basalt/core/device_take.hpp"
 #include "basalt/kernels/elementwise.hpp"
+#include "basalt/kernels/fitq2_dense.hpp"
 
 namespace basalt::models::museglimmer {
 
@@ -142,9 +143,27 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
     for (int l = l0; l < l1; ++l) {   // a layer starts with its attention's input in x.act
         const LayerWeights& w = m_.layer(l);
         const LayerShape& s = w.sh;
-        product(x, w.qgkv, x.qg, QG, rows, x.act, st);
+        float *pq, *pg, *pk, *pv;
+        int64_t ldq, ldg, ldk, ldv;
+        if (w.q.fitq2_type) {
+            pq = x.qg;
+            pg = pq + (size_t) rows * qd;
+            pk = pg + (size_t) rows * qd;
+            pv = pk + (size_t) rows * kd;
+            ldq = ldg = qd;
+            ldk = ldv = kd;
+            const uint16_t* act16 = reinterpret_cast<const uint16_t*>(x.act);
+            bk::fitq2_dense::gemm_bf16_f32(w.q.w, w.q.fitq2_type, qd, E, act16, rows, pq, st);
+            bk::fitq2_dense::gemm_bf16_f32(w.agate.w, w.agate.fitq2_type, qd, E, act16, rows, pg, st);
+            bk::fitq2_dense::gemm_bf16_f32(w.k.w, w.k.fitq2_type, kd, E, act16, rows, pk, st);
+            bk::fitq2_dense::gemm_bf16_f32(w.v.w, w.v.fitq2_type, kd, E, act16, rows, pv, st);
+        } else {
+            product(x, w.qgkv, x.qg, QG, rows, x.act, st);
+            pq = x.qg, pg = x.qg + qd, pk = x.qg + 2 * qd, pv = x.qg + 2 * qd + kd;
+            ldq = ldg = ldk = ldv = QG;
+        }
         Prep p;
-        p.q = x.qg, p.k = x.qg + 2 * qd, p.v = x.qg + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG;
+        p.q = pq, p.k = pk, p.v = pv, p.ldq = ldq, p.ldk = ldk, p.ldv = ldv;
         p.pos = pos;
         p.q_scale = g_.q_scale / std::sqrt((float) g_.hd), p.rope = w.rope, p.eps = g_.rms_eps;
         p.sh = s;
@@ -155,18 +174,28 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
         p.warm_keys = kWarmKeys;
         attn_prep(p, rows, st);
         Attn a;
-        a.q = x.qp, a.pos = pos, a.gate = x.qg + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m_.layer_kv_type(l);
+        a.q = x.qp, a.pos = pos, a.gate = pg, a.ld_gate = ldg, a.sh = s, a.kv_type = m_.layer_kv_type(l);
         a.kv = p.kv;
         a.max_keys = s.window > 0 ? s.window : full_keys;
         a.scratch = x.attn_scr;
         a.act = x.act;
         a.tree = p.tree;
         attn_rows(a, qd, rows, st);
-        product(x, w.o, x.tmp, E, rows, x.act, st);
+        if (w.o.fitq2_type) {
+            bk::fitq2_dense::gemm_bf16_f32(w.o.w, w.o.fitq2_type, E, qd, reinterpret_cast<const uint16_t*>(x.act), rows, x.tmp, st);
+        } else {
+            product(x, w.o, x.tmp, E, rows, x.act, st);
+        }
         // the post-attention norm and residual, then the MLP's input
         add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, st);
-        // the MLP: gate and up in one call, their SwiGLU out as the down product's bf16 rows
-        {
+        // the MLP
+        if (w.gate.fitq2_type) {
+            const uint16_t* act16 = reinterpret_cast<const uint16_t*>(x.act);
+            bk::fitq2_dense::gemm_bf16_f32(w.gate.w, w.gate.fitq2_type, g_.n_ff, E, act16, rows, x.fg, st);
+            bk::fitq2_dense::gemm_bf16_f32(w.up.w, w.up.fitq2_type, g_.n_ff, E, act16, rows, x.fu, st);
+            swiglu_f32(x.fg, x.fu, x.fg, (int64_t) rows * g_.n_ff, st);
+            bk::fitq2_dense::gemm_f32(w.down.w, w.down.fitq2_type, E, g_.n_ff, x.fg, rows, x.mlp, st);
+        } else {
             wg::Call c;
             c.fmt = wg::Format::Nvfp4;
             c.K = E;
@@ -176,8 +205,8 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
             c.epi = wg::Epilogue::SwiGLU;
             c.act_out = x.act_h;
             wg::gemm(c, x.act, rows, x.ws, st);
+            product(x, w.down, x.mlp, E, rows, x.act_h, st);
         }
-        product(x, w.down, x.mlp, E, rows, x.act_h, st);
         FfnEnd fe;
         fe.x = x.x, fe.mlp = x.mlp, fe.n_post = w.post_ffw, fe.eps_post = g_.post_eps, fe.eps = g_.rms_eps;
         if (l + 1 < g_.n_layers) {   // the next layer's attention input, or the final norm

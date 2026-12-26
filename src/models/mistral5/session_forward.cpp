@@ -1,3 +1,4 @@
+#include "models/mistral5/fitq2_dispatch.hpp"
 // src/models/mistral5/session_forward.cpp - a Mistral 5 session's forward: a call's staging, the window's graph, the
 // blocks' launches and the draw.
 #include "models/mistral5/session_internal.hpp"
@@ -320,6 +321,13 @@ void Session::decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t*
     const int LT = g_.n_latent, k = g_.n_used;
     TierExperts& ex = *m_.experts();
     const auto& rates = m_.rates(mw.layer);
+    if (rates.fitq2_descs) {
+        const int pairs = rows * k;
+        bk::moe_plan(ids, rows, k, g_.n_expert, ex.tab(mw.layer), w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, stream_);
+        basalt_fitq2::run_grouped(LT, g_.n_ff_exp, rates.fitq2_descs, ids, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst,
+                                   w.ex_tok, std::min(pairs, g_.n_expert), pairs, w.lat, w.ex_scr, w.ex_rows, stream_, g_.clamp);
+        return;
+    }
     if (rates.descs) {
         const int pairs = rows * k;
         bk::moe_plan(ids, rows, k, g_.n_expert, ex.tab(mw.layer), w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, stream_);

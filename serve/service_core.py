@@ -375,7 +375,6 @@ class ServiceCore:
         self.pool_gpu = None
         self.history = collections.deque(maxlen=500)    # finished requests, newest last
         self.requests_done = 0                           # finished requests since start
-        self._req_seq = 0                                # monotonically increasing per-service request id counter
         self.totals = {"prompt": 0, "reused": 0, "written": 0, "prompt_ms": 0.0, "decode_ms": 0.0}   # their sums
         from serve.prometheus import PromStats
         self.prom = PromStats()                          # latency histograms & finish/draft totals for /metrics
@@ -408,13 +407,6 @@ class ServiceCore:
         self.force_call_on_reopen = False                # tools offered, no call or answer yet, and the model opens a second thinking block: close it and force a call
         self.anthropic_think_unasked = True               # "anthropic_thinking": "on_request" -> False
         self._stop_ids = None
-
-    def next_request_id(self) -> str:
-        """Allocate an immutable per-service request identifier for completion accounting."""
-        acc = getattr(self, "accounting", self)
-        with self.status_lock:
-            acc._req_seq = getattr(acc, "_req_seq", 0) + 1
-            return f"srq_{acc._req_seq:06d}"
 
     def loaded(self) -> bool:
         return not hasattr(self.engine, "alive") or self.engine.alive()

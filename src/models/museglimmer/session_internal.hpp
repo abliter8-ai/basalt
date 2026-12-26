@@ -61,6 +61,7 @@ struct Shared {
     float *qg = nullptr, *qp = nullptr;                                  // [R][qgkv rows], [R][n_head hd]
     void* act = nullptr;                                                 // wgemm activations
     void* act_h = nullptr;                                               // the SwiGLU's bf16 rows for the down product
+    float *fg = nullptr, *fu = nullptr;                                  // [R][n_ff] FITQ2 MLP gate/up scratch
     wg::Workspace ws;                                                    // the products' split-K sums
     float* attn_scr = nullptr;
     float* hraw = nullptr;                                               // the head's rows [R][vocab rows]

@@ -1,3 +1,4 @@
+#include "models/mistral5/fitq2_dispatch.hpp"
 // src/models/mistral5/session.cpp - a Mistral 5 session's buffers, the settling of a window's kept rows, make_session and
 // session_bytes.
 #include <stdexcept>
@@ -106,7 +107,9 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     w.ex_dst = (int32_t*) a((size_t) P * 4);
     w.ex_tok = (int32_t*) a((size_t) P * 4);
     {
-        bk::NativeExpertLayout L = bk::native_expert_layout(39, 39, g.n_latent, g.n_ff_exp);
+        const int gu_type = g.expert_gu_type, d_type = g.expert_d_type, up_type = g.expert_up_type;
+        bk::NativeExpertLayout L = bk::native_expert_layout(gu_type, d_type, g.n_latent, g.n_ff_exp, 0.f,
+                                                             up_type);
         bk::native_expert_gateless(L, g.clamp);
         const int cap = RW * g.n_used;
         size_t bytes = bk::native_expert_scratch_bytes(L, cap);
@@ -114,6 +117,8 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
             w.ex_sort = a(bk::moe_sort_scratch(cap, g.n_expert));
             bytes = std::max(bytes, bk::exl3_expert_gateless_scratch_bytes(cap, g.n_latent, g.n_ff_exp));
         }
+        if (basalt_fitq2::fitq2_supported(gu_type))
+            bytes = std::max(bytes, basalt_fitq2::scratch_bytes(cap, g.n_latent, g.n_ff_exp));
         w.ex_scr = a(bytes);
     }
     if (!chunk)

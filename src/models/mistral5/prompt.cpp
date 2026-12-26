@@ -1,3 +1,4 @@
+#include "models/mistral5/fitq2_dispatch.hpp"
 // src/models/mistral5/prompt.cpp - the prompt path's buffers, its borrowing from the tier, its products and the staging
 // of the experts off the card (prompt.hpp).
 #include "models/mistral5/prompt.hpp"
@@ -446,7 +447,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             }
             up[(size_t) l * NE + e] = dev;
             const auto& el = m_.pack().experts[(size_t) l];
-            if (!cpu::exl3_supported(el.gu_type))
+            if (!cpu::exl3_supported(el.gu_type) && !basalt_fitq2::fitq2_supported(el.gu_type))
                 dn[(size_t) l * NE + e] = dev + el.blob_bytes / 2;
         }
     }
@@ -854,7 +855,7 @@ void PromptPath::exl3_products(int l, const float* lat, const int32_t* ids, int 
     };
     for (const auto& [types, experts] : groups) {
         const auto [u, v] = types;
-        const size_t down = cpu::exl3_matrix_bytes(u, d, f), vec = down + cpu::exl3_matrix_bytes(v, f, d);
+        const bool fitq2 = basalt_fitq2::fitq2_supported(u);
         for (int i = 0; i < (int) experts.size(); i += kDq) {
             const int count = std::min(kDq, (int) experts.size() - i);
             const void* blobs[kDq];
@@ -864,9 +865,14 @@ void PromptPath::exl3_products(int l, const float* lat, const int32_t* ids, int 
                 up[j] = dq_ + j * matrix;
                 dn[j] = up[j] + kDq * matrix;
             }
-            bk::exl3_dequant_mat_f16_multi(u, d, f, 0, vec, vec + 2 * d, blobs, up, count, st);
-            const size_t suh = vec + 2 * (d + f);
-            bk::exl3_dequant_mat_f16_multi(v, f, d, down, suh, suh + 2 * f, blobs, dn, count, st);
+            if (fitq2) {
+                basalt_fitq2::unpack(u, v, d, f, blobs, up, dn, count, st);
+            } else {
+                const size_t down = cpu::exl3_matrix_bytes(u, d, f), vec = down + cpu::exl3_matrix_bytes(v, f, d);
+                bk::exl3_dequant_mat_f16_multi(u, d, f, 0, vec, vec + 2 * d, blobs, up, count, st);
+                const size_t suh = vec + 2 * (d + f);
+                bk::exl3_dequant_mat_f16_multi(v, f, d, down, suh, suh + 2 * f, blobs, dn, count, st);
+            }
             for (int j = 0; j < count; ++j) {
                 const int e = experts[i + j];
                 for (int t = bounds[e]; t < bounds[e + 1]; t += kTile) {
@@ -886,7 +892,7 @@ void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, 
     const Geometry& g = m_.geo();
     const int NE = g.n_expert, LT = g.n_latent;
     if (staging_) cudaStreamWaitEvent(st, copied_[l & 1], 0);
-    if (m_.rates(l).table) {
+    if (m_.rates(l).table || m_.rates(l).fitq2_descs) {
         exl3_products(l, lat, ids, rows, out, st);
     } else {
         mx::quantize_tokens(lat, rows, LT, LT, route_act_, st);

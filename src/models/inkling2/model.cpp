@@ -1,6 +1,7 @@
 // src/models/inkling2/model.cpp - loads an Inkling 2 pack: every weight to the main card (with the layer split the later
 // layers' to the second), the embedding to mapped host memory, then the context sized from what the weights leave.
 #include "models/inkling2/model_internal.hpp"
+#include "models/inkling2/fitq2_experts.hpp"
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
@@ -421,7 +422,14 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         const ExpertLayer& el = pack_.experts[(size_t) l];
         if ((el.gu_type == GGML_TYPE_NVFP4) != (el.d_type == GGML_TYPE_NVFP4))
             return fail("layer " + std::to_string(l) + ": prefill requires NVFP4 on all three projections or none");
-        if (!basalt::kernels::native_expert_supported(el.gu_type, el.d_type, g.n_embd, g.n_ff_exp))
+        const bool is_fitq2 = basalt::kernels::cpu::fitq2_supported(el.gu_type) && basalt::kernels::cpu::fitq2_supported(el.d_type);
+        if (is_fitq2) {
+            const uint64_t want_b = fitq2_exp::gated_blob_bytes(el.gu_type, el.d_type, g.n_embd, g.n_ff_exp);
+            if (el.blob_bytes != want_b)
+                return fail("layer " + std::to_string(l) + ": FITQ2 expert blob_bytes mismatch (" +
+                            std::to_string(el.blob_bytes) + " vs " + std::to_string(want_b) + ")");
+            fitq2_exp::ensure_scratch(4096, g.n_embd, g.n_ff_exp, std::max(g.n_expert, 128));
+        } else if (!basalt::kernels::native_expert_supported(el.gu_type, el.d_type, g.n_embd, g.n_ff_exp))
             return fail("layer " + std::to_string(l) + ": no grouped expert kernels for gate/up type " +
                         std::to_string(el.gu_type) + ", down type " + std::to_string(el.d_type));
         w.gu_type = el.gu_type;

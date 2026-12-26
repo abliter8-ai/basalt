@@ -25,7 +25,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  CUDA_VERSION: "13.0.2"
+  CUDA_VERSION: "12.9"
   TAG: ${{ github.event.release.tag_name || inputs.tag }}
 
 jobs:
