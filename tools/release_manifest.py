@@ -17,8 +17,8 @@ import re
 import sys
 from pathlib import Path
 
-TAG = re.compile(r"v(\d+\.\d+\.\d+)")
-ARCHIVE = re.compile(r"basalt-v\d+\.\d+\.\d+-(?P<platform>[a-z0-9-]+)\.(?:tar\.gz|zip)")
+TAG = re.compile(r"v(\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?)")
+ARCHIVE = re.compile(r"basalt-v\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?-(?P<platform>[a-z0-9-]+)\.(?:tar\.gz|zip)")
 
 
 def sha256_of(path: Path) -> str:

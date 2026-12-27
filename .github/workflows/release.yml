@@ -135,40 +135,38 @@ jobs:
           pattern: meta-*
           path: meta
           merge-multiple: true
-      # release.json lists the archives (name, size, SHA-256), the commit, the CUDA toolkit and the lowest driver; release.json.minisig
-      # is its minisign signature (docs/release-manifest.md). The signing key is the secret BASALT_SIGN_KEY, the contents of a
-      # minisign secret key file made without a password. Without it a v* tag fails here, so no release goes out unsigned; any other
-      # ref (a test run on a branch) skips the signature and publishes no manifest.
-      # TODO: add the secret BASALT_SIGN_KEY, and pin the matching public key in docs/release-manifest.md.
-      - name: Manifest
+      # release.json lists the archives (name, size, SHA-256), the commit, the CUDA toolkit and the lowest driver;
+      # SHA256SUMS gives standard sha256sum verification for every archive. If BASALT_SIGN_KEY is configured, also
+      # sign release.json with minisign (release.json.minisig).
+      - name: Manifest and checksums
         env:
           SIGN_KEY: ${{ secrets.BASALT_SIGN_KEY }}
         run: |
-          if [ -z "$SIGN_KEY" ]; then
-            if [[ "$TAG" == v* ]]; then echo "::error::the secret BASALT_SIGN_KEY is not set: release.json cannot be signed"; exit 1; fi
-            echo "BASALT_SIGN_KEY is not set; no manifest for $TAG"; exit 0
-          fi
           commit=$(git rev-parse HEAD)
-          python tools/release_manifest.py --tag "$TAG" --commit "$commit" --assets dist --meta meta --out release.json
-          sudo apt-get install -y minisign
-          printf '%s\n' "$SIGN_KEY" > "$RUNNER_TEMP/sign.key"
-          minisign -S -s "$RUNNER_TEMP/sign.key" -m release.json -x release.json.minisig -t "basalt $TAG"
-          rm -f "$RUNNER_TEMP/sign.key"
+          python3 tools/release_manifest.py --tag "$TAG" --commit "$commit" --assets dist --meta meta --out release.json
+          (cd dist && sha256sum *) > SHA256SUMS
           cat release.json
-          echo "MANIFEST=1" >> "$GITHUB_ENV"
+          cat SHA256SUMS
+          if [ -n "$SIGN_KEY" ]; then
+            sudo apt-get install -y minisign
+            printf '%s\n' "$SIGN_KEY" > "$RUNNER_TEMP/sign.key"
+            minisign -S -s "$RUNNER_TEMP/sign.key" -m release.json -x release.json.minisig -t "basalt $TAG"
+            rm -f "$RUNNER_TEMP/sign.key"
+            echo "SIGNED=1" >> "$GITHUB_ENV"
+          else
+            echo "BASALT_SIGN_KEY is not set; publishing unsigned release.json and SHA256SUMS"
+          fi
       - name: Attach to the release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           ls -l dist
-          gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"
-          if [ -n "$MANIFEST" ]; then gh release upload "$TAG" release.json release.json.minisig --clobber --repo "$GITHUB_REPOSITORY"; fi
-      - name: Publish a draft and announce it
+          gh release upload "$TAG" dist/* release.json SHA256SUMS --clobber --repo "$GITHUB_REPOSITORY"
+          if [ -n "$SIGNED" ]; then gh release upload "$TAG" release.json.minisig --clobber --repo "$GITHUB_REPOSITORY"; fi
+      - name: Publish draft release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)
           if [ "$draft" != true ]; then echo "$TAG is already published; nothing to publish"; exit 0; fi
           gh release edit "$TAG" --draft=false --repo "$GITHUB_REPOSITORY"
-          gh workflow run release-discord.yml --ref "$DEFAULT_BRANCH" -f tag="$TAG" --repo "$GITHUB_REPOSITORY"

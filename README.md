@@ -1,188 +1,215 @@
-<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/basalt-lockup-dark.png"><img src="assets/basalt-lockup-light.png" alt="Basalt" width="480"></picture></p>
+**Agents** · Read [AGENTS.md](./AGENTS.md) before setup. [Project data](./docs/abliter8/repo.json)
 
-Basalt is a local inference engine for large language models: **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash**, **Qwen3.8-27B**, **Qwen4-35B-A3B**, **Qwen3.6-35B-A3B**, **Hy4-flash**, **Inkling 2 Mini**, **ERNIE-5.5-Flash**, **Gemma 4**, **GLM-5.3-Flash**, **Mistral 5 Nano** and **Muse Glimmer 1.5**. It runs
-on an NVIDIA Blackwell GPU (sm_120) on Linux and Windows x64, and on the integrated Blackwell of the DGX Spark and the RTX Spark
-(Arm64, sm_121), with what does not fit in VRAM
-(the experts of a mixture-of-experts model) in system RAM, and optionally on more GPUs. The server speaks the OpenAI and Anthropic APIs. Website: [basaltllm.com](https://basaltllm.com).
+![abliter8-ai/basalt: NVIDIA Blackwell inference engine fork with native EXL3 v8, FITQ 2.0, Pixtral vision and per-request runtime abliteration.](./docs/abliter8/hero.png)
 
-<p align="center"><img src="docs/img/frontend.webp" alt="The Basalt web UI while a reply streams" width="720"></p>
+# Basalt (abliter8 fork)
 
-**Help wanted:** spare Blackwell compute for testing? See [Contributing](CONTRIBUTING.md#other-ways-to-help).
+Run compressed EXL3 v8 and native FITQ 2.0 models on NVIDIA Blackwell hardware (RTX 50-series, RTX PRO Blackwell, DGX Spark and RTX Spark) from one prebuilt binary, with optional per-request runtime abliteration and zero weight duplication.
 
-Questions, help or just hanging out: join the [Discord](https://discord.gg/HMakYWw9G6).
+Requires an NVIDIA Blackwell primary GPU (compute capability 12.0 or 12.1) and an R580+ driver with CUDA 13 cuBLAS; Ampere and Ada cards are not supported as the primary GPU. Linux archives require glibc 2.38 or newer, Windows archives require the CUDA 13 cuBLAS DLLs and Visual C++ v14 Redistributable, and this fork tracks upstream Basalt v0.10.0 rather than later upstream-only releases.
 
-<p align="center">
-  <a href="https://github.com/sponsors/jesdga95"><img src="assets/donate/github.svg" height="44" alt="Sponsor on GitHub"></a>
-  <a href="https://ko-fi.com/jesdga"><img src="assets/donate/kofi.svg" height="44" alt="Support on Ko-fi"></a>
-  <a href="https://paypal.me/jesdga"><img src="assets/donate/paypal.svg" height="44" alt="Donate on PayPal"></a>
-</p>
+This repository is the **abliter8.ai** fork of [jesdga95/basalt](https://github.com/jesdga95/basalt). Every prebuilt release archive ships **both native EXL3 v8 and native FITQ 2.0 kernels together with per-request runtime abliteration (`--ablate`)**, alongside all standard upstream Basalt formats (MXFP4, NVFP4, GGUF and STQ).
 
-Installing a release for the first time? Follow the [step-by-step installation guide](docs/install.md).
+## Why this fork is needed
 
-## Requirements
+If you try to load an `abliter8-ai` **EXL3** or **FITQ 2.0** `.basalt` pack — or pass `--ablate` for Mistral 5 Nano — with upstream `jesdga95/basalt`, loading fails immediately:
 
-- Linux x86-64 with AVX2, or Windows 10 1903+ x64, with an NVIDIA Blackwell GPU (compute capability 12.0) ([platforms](docs/platforms.md)).
-- Or a DGX Spark or another GB10 machine: Linux Arm64 with its integrated Blackwell GPU (12.1) ([Arm64](docs/arm64.md)).
-- Or an RTX Spark laptop: Windows on Arm with the N1X's integrated Blackwell GPU (12.1) and CUDA 13.4+ ([Arm64](docs/arm64.md#windows-on-arm)).
-- An NVIDIA driver of the R580 branch or newer, and the CUDA 13 toolkit (or its cuBLAS package): Basalt loads cuBLAS at run time.
-- To build: CMake 3.30+ with Ninja and GCC 13+ on Linux, or Visual Studio 2022+ with its C++ workload on Windows.
-- Enough system RAM for the experts that do not fit in VRAM.
-- The prebuilt Linux archives need glibc 2.38 and a libstdc++ with `GLIBCXX_3.4.32` (GCC 13's), so they do not run on Ubuntu 22.04 (glibc 2.35). Build from source or use the container image there ([platforms](docs/platforms.md#release-archives)).
-- For the v0.9.0 Windows archives, install the
-  [Visual C++ v14 Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)
-  matching the archive (x64 or Arm64). Without it, even `basalt.exe doctor` can exit silently with `0xC0000135`.
-  Current source builds link the MSVC runtime statically by default.
-
-## Quick start
-
-Either unpack a prebuilt archive (Linux and Windows, x64 and Arm64) from a
-[release](https://github.com/jesdga95/basalt/releases) and make the server's Python environment in its folder with
-[uv](https://docs.astral.sh/uv/getting-started/installation/):
-
-Use a **v0.8.0 or newer** prebuilt archive for the commands below. Replace `X.Y.Z` and the platform with the
-folder name you unpacked. Run `uv sync` in the folder containing `pyproject.toml`, `uv.lock` and `serve/`.
-If uv cannot find `pyproject.toml`, check whether you are inside `bin/` or one level above the extracted folder.
-
-The v0.7.3 archive ships `requirements.txt`. Follow the [v0.7.3 instructions](https://github.com/jesdga95/basalt/blob/v0.7.3/README.md#quick-start)
-for that release or extract the newer archive into a fresh folder. Copying individual files from main mixes versions.
-
-```sh
-cd basalt-vX.Y.Z-linux-x64
-uv sync                                 # .venv with the packages uv.lock pins, and a Python 3.12-3.14 if the machine has none
+```text
+error: Mistral-5-Nano did not load: mistral5: experts.layout: bad line '0 168 168 0 3165184 168'
 ```
 
-Or build from source, which also makes `.venv` (and fetches uv when it is not installed):
+In that message, `168` is Basalt type ID `EXL3_4` (4-bit EXL3 routed experts). Upstream `jesdga95/basalt` restricts Mistral 5 Nano routed experts strictly to `MXFP4` in `src/models/mistral5/pack.cpp` and does not include native FITQ 2.0 kernels or Mistral 5 `--ablate` runtime steering.
+
+| Capability | Upstream `jesdga95/basalt` | This fork (`abliter8-ai/basalt`) |
+| --- | --- | --- |
+| **Mistral 5 Nano EXL3 v8 packs** (`2.18` / `3.02` / `3.16 bpw`) | Rejected (`MXFP4` experts only) | Native EXL3 dense + SMEM-`u4` MoE kernels, 5-draft `s125` MTP (`--spec 6`) and unpacked BF16 Pixtral vision (`--vision dynamic`) |
+| **Native FITQ 2.0 packs** (type IDs `224..239`) | Not supported | Native CUDA single-read `M=16` IMMA + coalesced prefill and AVX2/scalar CPU offload across Mistral 5 Nano, Qwen3.8-27B, Gemma 4 (12B and 31B), Inkling 2 Mini (`Q8_0` trunk) and Muse Glimmer 1.5 30B |
+| **Per-request abliteration (`--ablate`)** | Not present for Mistral 5 Nano | Loads a 1.01 MiB rank-3 residual-stream sidecar (`abliteration_edit.safetensors`) with zero weight duplication and isolated KV caches across aligned and `-ablit` requests |
+| **kittyCart v2.3 context engine** | Not present | Opt-in split-turn prefix caching and overlays (`--kittycart-*`; off unless enabled) |
+| **Upstream MXFP4 / NVFP4 / GGUF / STQ packs** | Latest upstream `main` | Supported (forked from upstream `v0.10.0`) |
+
+**When to use upstream instead:** If you only run upstream `jesdga/*` MXFP4, NVFP4, GGUF or STQ packs and do not need EXL3 Mistral 5, FITQ 2.0 or `--ablate`, use [upstream `jesdga95/basalt`](https://github.com/jesdga95/basalt) to get newer upstream-only changes.
+
+## Install from a prebuilt release (no compiler needed)
+
+Prebuilt archives are published under [GitHub Releases](https://github.com/abliter8-ai/basalt/releases) for four targets:
+
+| Platform | Target hardware | Archive |
+| --- | --- | --- |
+| **Linux x64** (`glibc 2.38+`, Ubuntu 24.04+) | RTX 5060 Ti / 5070 Ti / 5080 / 5090 / RTX PRO Blackwell (`sm_120`) | `basalt-<tag>-linux-x64.tar.gz` |
+| **Linux Arm64** (`glibc 2.38+`) | NVIDIA DGX Spark / GB10 (`sm_121`) | `basalt-<tag>-linux-arm64.tar.gz` |
+| **Windows x64** (Windows 10 1903+ / 11) | RTX 50-series / RTX PRO Blackwell (`sm_120`) | `basalt-<tag>-windows-x64.zip` |
+| **Windows Arm64** | RTX Spark laptop / N1X (`sm_121`, CUDA 13.4+) | `basalt-<tag>-windows-arm64.zip` |
+
+Each release includes `SHA256SUMS` and `release.json` so you can verify downloads before unpacking.
+
+### Prerequisites before first launch
+
+- **NVIDIA driver:** R580 branch or newer on all platforms.
+- **CUDA 13 cuBLAS:** Basalt loads cuBLAS at run time.
+  - **Linux:** Install the CUDA 13 toolkit or `libcublas-13-0`.
+  - **Windows:** Either install the CUDA 13 toolkit, or download NVIDIA's CUDA 13 `libcublas` redistributable zip (`windows-x86_64/` or `windows-arm64/`) and place `cublas64_13.dll` and `cublasLt64_13.dll` beside `bin\basalt.exe`. Also install the matching [Visual C++ v14 Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist) (x64 or Arm64) if `basalt.exe doctor` exits silently.
+- **Python environment manager:** [uv](https://docs.astral.sh/uv/getting-started/installation/) (`uv sync` creates `.venv` with the exact server dependencies pinned in `uv.lock`).
+
+### Check your machine first
+
+Unpack the matching prebuilt archive from [Releases](https://github.com/abliter8-ai/basalt/releases) (or build from source), install [uv](https://docs.astral.sh/uv/getting-started/installation/), and run inside the unpacked folder containing `pyproject.toml` and `uv.lock`.
 
 ```sh
-git clone https://github.com/jesdga95/basalt
+uv sync
+./bin/basalt doctor
+```
+
+Reports your NVIDIA driver, Blackwell GPU (`sm_120` or `sm_121`), CUDA 13 cuBLAS library and Python environment with zero errors before downloading model weights. On Windows PowerShell, run `.\bin\basalt.exe doctor`. [Check the source](https://github.com/abliter8-ai/basalt/blob/7096f58500d13490493fe8cd40d04f87bbdd0dbd/docs/install.md)
+
+Want automated hardware detection, weight downloads and launcher generation across engines? Use [abliter8-ai/euroKitty](https://github.com/abliter8-ai/euroKitty).
+
+## Run EXL3 v8 and per-request abliteration
+
+All three NemoChonk Nano 95B packs in [`abliter8-ai/NemoChonk-Nano-95B-A7B-GSQ-RCO-EXL3-Basalt`](https://huggingface.co/abliter8-ai/NemoChonk-Nano-95B-A7B-GSQ-RCO-EXL3-Basalt) (`2.18 bpw` 30.36 GiB, `3.02 bpw` 40.04 GiB, `3.16 bpw` 41.30 GiB) ship **stock (aligned)** weights with the 3.11 GiB BF16 Pixtral vision encoder and 5-draft `s125` MTP head bundled inside one `.basalt` file.
+
+### 1. Download one pack (not all three)
+
+```sh
+uv tool run --from huggingface-hub hf download \
+  abliter8-ai/NemoChonk-Nano-95B-A7B-GSQ-RCO-EXL3-Basalt \
+  nemochonk-nano-gsq-rco-exl3-2.18bpw.basalt SHA256SUMS \
+  --local-dir models
+```
+
+### 2. Serve stock (aligned, vision + 5-draft MTP)
+
+```sh
+./bin/basalt serve models/nemochonk-nano-gsq-rco-exl3-2.18bpw.basalt \
+  --vision dynamic \
+  --kv fp8 \
+  --spec 6 \
+  --max-context 131072 \
+  --host 127.0.0.1 \
+  --port 8080
+```
+
+On Windows PowerShell, replace `./bin/basalt` with `.\bin\basalt.exe` and use backtick line continuations (`` ` ``). Drop `--vision dynamic` if you want text-only residency (saves ~3.11 GiB).
+
+### 3. Add live per-request abliteration (`--ablate`)
+
+The `.basalt` weights are **not** pre-abliterated. To enable abliterated output without a second 30–41 GiB checkpoint, download the 1.01 MiB `abliteration_edit.safetensors` sidecar from [abliter8-ai/nemochonk-abliteration-sidecar](https://github.com/abliter8-ai/nemochonk-abliteration-sidecar) (sourced from `OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored`) and pass it to `serve`:
+
+```sh
+./bin/basalt serve models/nemochonk-nano-gsq-rco-exl3-2.18bpw.basalt \
+  --vision dynamic \
+  --ablate models/abliteration_edit.safetensors \
+  --ablate-mode request \
+  --kv fp8 \
+  --spec 6 \
+  --max-context 131072 \
+  --host 127.0.0.1 \
+  --port 8080
+```
+
+- `--ablate-mode request` (default under `serve`) exposes both the aligned base model ID and the `-ablit` / `-abliterated` aliases on `/v1/models` against one resident set of weights, with separate KV-cache isolation so aligned and abliterated conversations cannot contaminate one another.
+- `--ablate-mode all` applies the edit unconditionally to every request.
+- Because `--ablate` acts on Mistral 5 Nano's post-`o_proj` residual stream, the same 1.01 MiB sidecar works identically on **EXL3**, **FITQ 2.0** and **MXFP4** Mistral 5 Nano packs.
+- **Measured trade-off:** Abliteration removes refusal behaviour, and upstream OpenUncensored testing reported higher willingness to answer unanswerable questions (42 vs 36 out of 100 on the earlier weight-merged edit).
+
+Verify the server is live and inspect the advertised model IDs:
+
+```sh
+curl -sS http://127.0.0.1:8080/health
+curl -sS http://127.0.0.1:8080/v1/models
+```
+
+Recommended Mistral 5 Nano sampling: `temperature=1.0`, `top_p=1.0`, `min_p=0.005`, with per-request `reasoning_effort` (`low`, `high` or `max`).
+
+## Run native FITQ 2.0 packs
+
+This fork executes FITQ 2.0 packs directly from their compressed trellis layout (no FP8 or NVFP4 re-expansion) using specialised CUDA `M=16` IMMA / coalesced prefill kernels and AVX2 / scalar CPU expert offload.
+
+| Model | Format | File size | Fits on | Hugging Face repository |
+| --- | --- | ---: | --- | --- |
+| **NemoChonk Nano 95B** | EXL3 v8 (`2.18` / `3.02` / `3.16 bpw`) | `30.4`–`41.3 GiB` | 16 GB Blackwell + RAM, or DGX Spark | [`NemoChonk-Nano-95B-A7B-GSQ-RCO-EXL3-Basalt`](https://huggingface.co/abliter8-ai/NemoChonk-Nano-95B-A7B-GSQ-RCO-EXL3-Basalt) |
+| **NemoChonk Nano 95B** | FITQ 2.0 (`1.9` / `3.15 bpw`) | `27`–`41 GB` | 16 GB Blackwell + RAM, or DGX Spark | [`FITQ2-1.9bpw-BASALT`](https://huggingface.co/abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-1.9bpw-BASALT) · [`FITQ2-3.15bpw-BASALT`](https://huggingface.co/abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-3.15bpw-BASALT) |
+| **Gemma 4 31B Heretic** | FITQ 2.0 (`3.0 bpw` + assistant) | `15.41 GB` | Single 16 GB RTX 5070 Ti (`14.1 GiB` VRAM) or DGX Spark | [`Gemma-4-31B-it-Heretic-FITQ2-3.0bpw-BASALT`](https://huggingface.co/abliter8-ai/Gemma-4-31B-it-Heretic-FITQ2-3.0bpw-BASALT) |
+| **Gemma 4 12B** | FITQ 2.0 (`2.5` / `3.5 bpw` + assistant) | `6.67` / `8.03 GB` | Any 12–16 GB Blackwell card or DGX Spark | [`FITQ2-2.5bpw-BASALT`](https://huggingface.co/abliter8-ai/Gemma-4-12B-it-FITQ2-2.5bpw-BASALT) · [`FITQ2-3.5bpw-BASALT`](https://huggingface.co/abliter8-ai/Gemma-4-12B-it-FITQ2-3.5bpw-BASALT) |
+| **Qwen3.8-27B Heretic** | FITQ 2.0 (`2.5` / `3.5 bpw` + DFlash 2) | `14.81` / `17.87 GB` | Single 16 GB card (`2.5 bpw`), dual 16 GB or DGX Spark (`3.5 bpw`) | [`FITQ2-2.5bpw-BASALT`](https://huggingface.co/abliter8-ai/Qwen3.8-27B-Heretic-FITQ2-2.5bpw-BASALT) · [`FITQ2-3.5bpw-BASALT`](https://huggingface.co/abliter8-ai/Qwen3.8-27B-Heretic-FITQ2-3.5bpw-BASALT) |
+| **Inkling 2 Mini** | FITQ 2.0 (`3.5 bpw` + `Q8_0` trunk + DFlash 2) | `13.64 GB` | Single 16 GB Blackwell card or DGX Spark | [`Inkling-2-Mini-abliterated-FITQ2-3.5bpw-BASALT`](https://huggingface.co/abliter8-ai/Inkling-2-Mini-abliterated-FITQ2-3.5bpw-BASALT) |
+
+Example — run **Gemma 4 31B Heretic** (`3.0 bpw` FITQ 2.0 + 4-layer assistant drafter) on a single 16 GB RTX 5070 Ti:
+
+```sh
+./bin/basalt serve models/Gemma-4-31B-it-Heretic-FITQ2-3.0bpw-BASALT.basalt \
+  --kv fp8 \
+  --vram-reserve-mib 128 \
+  --spec 8 \
+  --max-context 8192 \
+  --host 127.0.0.1 \
+  --port 8080
+```
+
+## Measured performance
+
+### EXL3 v8 on a 16 GB RTX 5070 Ti under load
+
+Measured on one 16 GB RTX 5070 Ti (14.3 GiB VRAM used at 131K context, remaining experts in DDR4 host RAM) with llama-benchy, 128-token replies, verify-window 4 and --ablate-mode request. The 1-request point used 512-token prompts; 2, 4 and 8 concurrent requests used 2,048-token prompts. Values are total tokens/s from the first token of the first request to the last token of the last request, which includes prompt reading for concurrent requests.
+
+![On a 16 GB RTX 5070 Ti with RAM offload, the 2.18 bpw EXL3 pack held 89.4 to 92.2 tokens/s total from 1 to 4 concurrent requests and 80.4 at 8. The 3.16 bpw pack ranged from 80.9 at 1 request down to 58.6 at 8.](./docs/abliter8/exl3_scaling.png)
+
+| Concurrent requests | 2.18 bpw (30.4 GiB) total (tokens/s) | 3.16 bpw (41.3 GiB) total (tokens/s) |
+| --- | --- | --- |
+| 1 | 89.4 | 80.9 |
+| 2 | 89.1 | 65.6 |
+| 4 | 92.2 | 66.8 |
+| 8 | 80.4 | 58.6 |
+
+A single 16 GB card runs a 95B mixture-of-experts model at 80–92 tokens/s total across up to four requests by spilling cold experts to host RAM. Under heavier queueing, host-memory traffic caps aggregate throughput and increases per-request latency. [NemoChonk EXL3-Basalt card](https://huggingface.co/abliter8-ai/NemoChonk-Nano-95B-A7B-GSQ-RCO-EXL3-Basalt/blob/a484bd5ff9294c73c357ecb252f6f8ec639d68a1/README.md)
+
+On a single-stream Cheblan `P1–P6` greedy run (`T=0`, `131K` context, `--spec 6`), the same EXL3 v8 packs reached **110.5 tok/s** (`2.18 bpw`) and **84.8 tok/s** (`3.16 bpw`) on DGX Spark (`GB10`), and **107.0 tok/s** (`2.18 bpw`) and **78.1 tok/s** (`3.16 bpw`) on a 16 GB RTX 5070 Ti (`5,090–5,095 tok/s` cold 32K prompt reading). Live `--ablate` toggling measured `-0.20%` to `-0.25%` overhead on DGX Spark with zero KV-cache bleed.
+
+### Native FITQ 2.0 single-stream speed on DGX Spark
+
+Measured on one NVIDIA GB10 DGX Spark (sm_121) running abliter8-ai/basalt commit 7096f5850 with single-read M=16 FITQ 2.0 IMMA kernels and 128-byte coalesced prefill. Each speculative bar is the mean of prose, code and JSON single-stream runs with each model's bundled drafter (--spec 16 for Inkling 2 Mini, Muse Glimmer 1.5 and Qwen3.8-27B; --spec 8 for Gemma 4 12B and 31B). Plain bars use --spec 0.
+
+![With speculative decoding enabled on one DGX Spark, native FITQ 2.0 single-stream generation rose from 8.3–33.9 tokens/s plain to 30.6–70.2 tokens/s across five models, led by Inkling 2 Mini at 70.2 and Gemma 4 12B at 60.8.](./docs/abliter8/spark_fitq2.png)
+
+| Model (FITQ 2.0) | With drafter (tok/s) | Plain (--spec 0) (tok/s) | Drafter |
+| --- | --- | --- | --- |
+| Inkling 2 Mini · 3.5 bpw | 70.2 | 33.9 | DFlash 2 (--spec 16) |
+| Gemma 4 12B · 3.5 bpw | 60.8 | 21.3 | Assistant (--spec 8) |
+| Muse Glimmer 1.5 30B · 6.0 bpw | 40.6 | 8.3 | NVFP4 DFlash 2 (--spec 16) |
+| Qwen3.8-27B Heretic · 3.5 bpw | 38.0 | 10.2 | DFlash 2 (--spec 16) |
+| Gemma 4 31B Heretic · 3.0 bpw | 30.6 | 8.8 | Assistant (--spec 8) |
+
+Bundled draft heads and single-read M=16 FITQ 2.0 kernels lift single-stream generation by 2.1x to 4.9x on unified memory without re-quantising weights to FP8 or NVFP4. [abliter8-ai/basalt @ 7096f5850](https://github.com/abliter8-ai/basalt/tree/7096f58500d13490493fe8cd40d04f87bbdd0dbd)
+
+On a single 16 GB RTX 5070 Ti (`896 GB/s` GDDR7), the same FITQ 2.0 packs with speculative decoding measured **52.9 prose / 62.3 code tok/s** on Gemma 4 31B Heretic (`3.0 bpw`, `--spec 8`, `38/40 = 95.0%` on 4x10 quality), **54.1 prose / 66.0 code tok/s** on Qwen3.8-27B Heretic (`2.5 bpw`, `--spec 8`, `38/40 = 95.0%`), and **115.1 prose / 150.1 code tok/s** on Inkling 2 Mini (`3.5 bpw`, `--spec 4`, `35/40 = 87.5%`).
+
+## Building from source
+
+Build every model (including EXL3, FITQ 2.0 and `--ablate`) with CMake 3.30+, CUDA 13 and Ninja (Linux, GCC 13+) or Visual Studio 2022+ (Windows):
+
+```sh
+git clone https://github.com/abliter8-ai/basalt.git
 cd basalt
-cmake --workflow --preset release       # every model: bin/basalt, bin/basalt-bench, bin/basalt-vision, and .venv
+cmake --workflow --preset release
 ```
 
-Optional, to build only some models:
+To compile only one model family (for example, Mistral 5 Nano):
 
 ```sh
-cmake --preset release -DBASALT_MODELS=qwen4exp
+cmake --preset release -DBASALT_MODELS=mistral5
 cmake --build --preset release
 ```
 
-The preset builds with Ninja on Linux and with Visual Studio on Windows, so no Developer prompt is needed. A build of
-some models only, the tests, or a generator of your own: [building](docs/building.md).
-
-Then check the machine. `basalt doctor` names each missing piece (driver, GPU, cuBLAS, Python packages) in one line with
-its fix, and `basalt serve` runs the same checks before it starts. The Windows archive needs the CUDA 13 cuBLAS DLLs at
-run time: download a CUDA 13 `libcublas` zip from NVIDIA's redist folder
-(`https://developer.download.nvidia.com/compute/cuda/redist/libcublas/windows-x86_64/`, or `windows-arm64/` on Arm64)
-and copy `bin\x64\cublas64_13.dll` and `bin\x64\cublasLt64_13.dll` (`bin\arm64\` on Arm64) beside `basalt.exe` (or put
-that folder on `PATH`), or install the CUDA 13 toolkit; `doctor` names the cuBLAS DLL it could not load:
-
-```sh
-bin/basalt doctor
-```
-
-On Windows, run `.\bin\basalt.exe doctor` from PowerShell.
-
-This example uses one Blackwell card. From the Basalt folder, download the [Qwen4 NVFP4 pack](docs/models/qwen4-35b-a3b.md):
-
-```sh
-uv tool run --from huggingface-hub hf download jesdga/Qwen4-35B-A3B-Basalt Qwen4-35B-A3B-NVFP4.basalt --local-dir models
-```
-
-`uv tool run` runs the Hugging Face CLI in a separate Python environment. If CMake fetched `uv` during a source build,
-replace `uv` in the command with the executable path printed after `made by` in the configure output. Quote the path if it
-contains spaces. In PowerShell, use `& "<path-to-uv.exe>" tool run ...`.
-
-Put the settings in `basalt_config.json`:
-
-```json
-{
-  "version": 2,
-  "models": [{ "model": "models/Qwen4-35B-A3B-NVFP4.basalt", "alias": "qwen4", "gpu": 0, "kv": "int8", "max-context": 8192 }],
-  "server": { "port": 8080 }
-}
-```
-
-```sh
-bin/basalt serve --config basalt_config.json
-```
-
-On Windows, start it with `.\bin\basalt.exe serve --config basalt_config.json`. The console logs `loaded` when the weights are ready. A client can check the `loaded` field at `http://127.0.0.1:8080/health`.
-
-Send the first message with the OpenAI-compatible API:
-
-```sh
-curl -sS http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
-  -d '{"model":"qwen4","messages":[{"role":"user","content":"Reply with the word ready."}],"max_tokens":32,"reasoning_effort":"none"}'
-```
-
-In PowerShell:
-
-```powershell
-$body = '{"model":"qwen4","messages":[{"role":"user","content":"Reply with the word ready."}],"max_tokens":32,"reasoning_effort":"none"}'
-(Invoke-RestMethod -Uri 'http://127.0.0.1:8080/v1/chat/completions' -Method Post -ContentType 'application/json' -Body $body).choices[0].message.content
-```
-
-See [configuration](docs/configuration/index.md) and [example configurations](docs/configuration/examples.md) for other context sizes and multi-GPU setups.
-The server's own API reference is at `/openapi.json`, rendered as Swagger UI at `/docs` and ReDoc at `/redoc` ([api](docs/api.md)).
-
-## Models
-
-| Model | Context | Drafter | Images | Pack | Precision |
-|---|---|---|---|---|---|
-| [Qwen3.8-Flash-Next](docs/models/qwen38-flash-next.md) | 262K, longer with YaRN | MTP | yes | [Hugging Face](https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt) | [precision](docs/precision/qwen38-flash-next.md) |
-| [DeepSeek-V4.1-Flash](docs/models/deepseek41.md) | 1M | DSpark | yes | [Hugging Face](https://huggingface.co/jesdga/DeepSeek-V4.1-Flash-1017-Basalt) ([STQ](docs/models/deepseek41.md#community-stq-packs)) | [precision](docs/precision/deepseek41.md) |
-| [Qwen3.8-27B](docs/models/qwen38-27b.md) | 262K | DFlash 2 | yes | [Hugging Face](https://huggingface.co/jesdga/Qwen3.8-27B-Basalt) | [precision](docs/precision/qwen38-27b.md) |
-| [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md) | 1M | DFlash 2, MTP | yes | [Hugging Face](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt) ([STQ](docs/models/qwen4-35b-a3b.md#community-stq-packs)) | [precision](docs/precision/qwen4-35b-a3b.md) |
-| [Qwen3.6-35B-A3B](docs/models/qwen36-35b-a3b.md) | 262K | MTP | yes | [Hugging Face](https://huggingface.co/jesdga/Qwen3.6-35B-A3B-Basalt) | [precision](docs/precision/qwen36-35b-a3b.md) |
-| [Hy4-flash](docs/models/hy4-flash.md) | 1M | DFly2 | yes | [Hugging Face](https://huggingface.co/jesdga/Hy4-flash-Basalt) ([hybrids](docs/models/hy4-flash.md#community-hybrid-packs)) | [precision](docs/precision/hy4-flash.md) |
-| [Inkling 2 Mini](docs/models/inkling2.md) | 1M | DSpark | yes | [Hugging Face](https://huggingface.co/jesdga/Inkling-2-Mini-Basalt) | [precision](docs/precision/inkling2.md) |
-| [ERNIE-5.5-Flash](docs/models/ernie55.md) | 1M | DSpark | no | [Hugging Face](https://huggingface.co/florian862-art/ERNIE-5.5-Flash-Preview-Basalt) | [precision](docs/precision/ernie55.md) |
-| [Gemma 4](docs/models/gemma4.md) | 262K | assistant drafter | 26B A4B and 31B | [Hugging Face](https://huggingface.co/jesdga/Gemma-4-Basalt) | [precision](docs/precision/gemma4.md) |
-| [Mistral 5 Nano](docs/models/mistral5.md) | 1M | MTP | yes | [Hugging Face](https://huggingface.co/jesdga/Mistral-5-Nano-Basalt) | [precision](docs/precision/mistral5.md) |
-| [Muse Glimmer 1.5](docs/models/museglimmer.md) | 1M | DFlash 2 | yes | [Hugging Face](https://huggingface.co/jesdga/Muse-Glimmer-1.5-Basalt) | [precision](docs/precision/museglimmer.md) |
-| [GLM-5.3-Flash](docs/models/glm-5-3-flash.md) | the pack's own | next-n, off by default | no | [convert from Unsloth's GGUFs](docs/models/glm-5-3-flash.md#pack) | [precision](docs/models/glm-5-3-flash.md#against-the-bf16-reference) |
-
-Every model reads documents (PDF, text), and its drafter is on by default unless the table says otherwise.
-
-STQ-Trellis (`v8`) packs use mixed-bitrate per-expert trellis quantization (1.50 to 4.00 bpw) for smaller VRAM/RAM footprints; supported for DeepSeek-V4.1-Flash (single GPU, two-GPU `--gpu-mode split`, and multi-GPU `--gpu-mode peer`, with lower KLD at matched size) and Qwen4-35B-A3B (single GPU), with further models to follow.
-
-All models compared, with each one's context limit, flags and cards: [models](docs/models/index.md).
-
-## Video
-
-Qwen4-35B-A3B, Qwen3.8-Flash-Next, Qwen3.8-27B and Muse Glimmer 1.5 read video; DeepSeek, Hy4-flash, Inkling 2 Mini, ERNIE-5.5-Flash, Gemma 4, GLM-5.3-Flash and Mistral 5 Nano do not. A video is named like an image in a chat message, and needs
-`--vision` and FFmpeg on the machine. Flash-Next decodes frames on the GPU with NVDEC; the 27B decodes them on the CPU.
-How a request names a video, and the limits: [video](docs/running.md#video).
+The release preset creates `bin/basalt`, `bin/basalt-bench`, `bin/basalt-device`, `bin/basalt-vision` and `.venv`. Detailed build options, Dockerfiles and platform notes remain in [docs/building.md](docs/building.md), [docs/install.md](docs/install.md), [docs/platforms.md](docs/platforms.md) and [docs/arm64.md](docs/arm64.md).
 
 ## Documentation
 
-- **About:** [what Basalt is and who makes it](docs/about.md).
-- **Run:** [running](docs/running.md), [metrics for sizing](docs/metrics.md), [configuration](docs/configuration/index.md), [models and the router](docs/configuration/models.md),
-  [sampling](docs/configuration/sampling.md), [image sources](docs/configuration/image-sources.md),
-  [documents](docs/configuration/documents.md),
-  [diagnostics](docs/configuration/diagnostics.md), [platforms](docs/platforms.md).
-- **Models:** [models](docs/models/index.md), [Flash-Next](docs/models/qwen38-flash-next.md), [DeepSeek](docs/models/deepseek41.md),
-  [Qwen3.8-27B](docs/models/qwen38-27b.md), [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md), [Qwen3.6-35B-A3B](docs/models/qwen36-35b-a3b.md), [Hy4-flash](docs/models/hy4-flash.md), [Inkling 2 Mini](docs/models/inkling2.md),
-  [ERNIE-5.5-Flash](docs/models/ernie55.md), [Gemma 4](docs/models/gemma4.md), [Mistral 5 Nano](docs/models/mistral5.md), [Muse Glimmer 1.5](docs/models/museglimmer.md),
-  [the `.basalt` file](docs/model-file.md), [file format changes](docs/basalt-file-changelog.md).
-- **Quality:** [precision](docs/precision/index.md), [method](docs/precision/quality-suite.md).
-- **Build and develop:** [building](docs/building.md), [adding a model](docs/architecture/adding-a-model.md), [community runs](docs/community.md),
-  [changelog](docs/changelog/index.md), [contributing](CONTRIBUTING.md).
-- **Coding agents:** In a Basalt checkout, ask your agent to read [AGENTS.md](AGENTS.md) and follow [CONTRIBUTING.md](CONTRIBUTING.md) before changing or benchmarking Basalt.
+- **Setup and running:** [installation guide](docs/install.md), [running](docs/running.md), [configuration](docs/configuration/index.md), [example configurations](docs/configuration/examples.md), [sampling](docs/configuration/sampling.md), [image sources](docs/configuration/image-sources.md), [diagnostics](docs/configuration/diagnostics.md), [API](docs/api.md).
+- **Models and formats:** [all models](docs/models/index.md), [Mistral 5 Nano](docs/models/mistral5.md), [Gemma 4](docs/models/gemma4.md), [Inkling 2 Mini](docs/models/inkling2.md), [Qwen3.8-27B](docs/models/qwen38-27b.md), [Muse Glimmer 1.5](docs/models/museglimmer.md), [the `.basalt` container](docs/model-file.md).
+- **Companion repositories:** [abliter8-ai/nemochonk-abliteration-sidecar](https://github.com/abliter8-ai/nemochonk-abliteration-sidecar) (1.01 MiB sidecar + engine compatibility matrix) and [abliter8-ai/euroKitty](https://github.com/abliter8-ai/euroKitty) (automated installer and hardware matrix).
 
-## Credits
+## Support, credits and licence
 
-- **Code:** [Strata](https://github.com/Niko1221/Strata) (MIT), where Basalt started; [Infernix](https://github.com/Wallawalla47/Infernix)
-  (Ian Ranson and contributors, Apache-2.0), whose kernels are adapted; [ggml and llama.cpp](https://github.com/ggml-org/llama.cpp)
-  (MIT); and [NInfer](https://github.com/Neroued/ninfer) (Neroued and contributors, Apache-2.0), whose FP8, int8 and expert
-  kernels are adapted. Licences: [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES).
-- **Models:** [Qwen](https://huggingface.co/Qwen), [DeepSeek](https://huggingface.co/deepseek-ai), [Tencent](https://huggingface.co/tencent) (Hy4-flash), Thinking Machines Lab (Inkling 2 Mini), [Baidu](https://huggingface.co/baidu) (ERNIE-5.5-Flash), [Google](https://huggingface.co/google) (Gemma 4), [Mistral AI](https://huggingface.co/mistralai) (Mistral 5 Nano) and [Meta](https://huggingface.co/meta-models) (Muse Glimmer 1.5), under the licences on their cards;
-  [Unsloth](https://huggingface.co/unsloth)'s GGUFs; [NVIDIA](https://huggingface.co/nvidia)'s NVFP4 checkpoints;
-  [QUASAR-QAT](https://huggingface.co/QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4)'s NVFP4 27B (Apache-2.0); [z-lab](https://huggingface.co/z-lab/Qwen3.8-27B-DFlash2)'s DFlash 2 drafter.
-
-Thank you to everyone who has [contributed](https://github.com/jesdga95/basalt/graphs/contributors) or
-[sponsored](https://github.com/sponsors/jesdga95) the project.
-
-## License
-
-MIT, see [LICENSE](LICENSE).
+- **Issues with EXL3 packs, FITQ 2.0 packs, `--ablate` or fork releases:** open an issue on [abliter8-ai/basalt](https://github.com/abliter8-ai/basalt/issues) with the output of `bin/basalt doctor`, your release tag or commit SHA, GPU/RAM configuration and exact launch flags.
+- **Upstream Basalt:** Built on [jesdga95/basalt](https://github.com/jesdga95/basalt) (MIT, [basaltllm.com](https://basaltllm.com), [upstream Discord](https://discord.gg/HMakYWw9G6)). Upstream credits [Strata](https://github.com/Niko1221/Strata) (MIT), [Infernix](https://github.com/Wallawalla47/Infernix) (Apache-2.0), [ggml and llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT) and [NInfer](https://github.com/Neroued/ninfer) (Apache-2.0). Fork extensions build on [ExLlamaV3](https://github.com/turboderp-org/exllamav3), [FITQ 2.0](https://github.com/Morrowmake/fitq) and the rank-3 residual sidecar from [OpenUncensored](https://huggingface.co/OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored).
+- **Licence:** MIT — see [LICENSE](LICENSE) and [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES). Model weights and draft heads remain under their own Hugging Face licences.

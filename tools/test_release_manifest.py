@@ -58,6 +58,18 @@ def test_bad_tag_or_commit(tmp_path, tag, commit):
         rm.manifest(tag, commit, a, meta, 580)
 
 
+def test_manifest_accepts_fork_prerelease_tag(tmp_path):
+    a, meta = tmp_path / "a", tmp_path / "meta"
+    a.mkdir(); meta.mkdir()
+    (a / "basalt-v0.10.0-abliter8.1-linux-x64.tar.gz").write_bytes(b"xyz")
+    (a / "basalt-v0.10.0-abliter8.1-windows-x64.zip").write_bytes(b"win")
+    (meta / "linux-x64.json").write_text('{"cuda_version": "13.0.2"}')
+    (meta / "windows-x64.json").write_text('{"cuda_version": "13.0.2"}')
+    m = rm.manifest("v0.10.0-abliter8.1", SHA, a, meta, 580)
+    assert m["version"] == "0.10.0-abliter8.1" and m["tag"] == "v0.10.0-abliter8.1"
+    assert [x["platform"] for x in m["assets"]] == ["linux-x64", "windows-x64"]
+
+
 def test_stray_file_missing_sidecar_and_empty_folder(tmp_path):
     a, meta = folder(tmp_path)
     (meta / "windows-arm64.json").unlink()

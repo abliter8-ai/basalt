@@ -1,0 +1,183 @@
+{
+  "version": 2,
+  "repo": "abliter8-ai/basalt",
+  "revision": "7096f58500d13490493fe8cd40d04f87bbdd0dbd",
+  "reviewed_on": "2026-12-27",
+  "title": "Basalt (abliter8 fork)",
+  "description": "NVIDIA Blackwell inference engine with native EXL3, FITQ 2.0, Pixtral vision and per-request abliteration.",
+  "purpose": "Run compressed EXL3 v8 and native FITQ 2.0 models on NVIDIA Blackwell hardware (RTX 50-series, RTX PRO Blackwell, DGX Spark and RTX Spark) from one prebuilt binary, with optional per-request runtime abliteration and zero weight duplication.",
+  "limitations": "Requires an NVIDIA Blackwell primary GPU (compute capability 12.0 or 12.1) and an R580+ driver with CUDA 13 cuBLAS; Ampere and Ada cards are not supported as the primary GPU. Linux archives require glibc 2.38 or newer, Windows archives require the CUDA 13 cuBLAS DLLs and Visual C++ v14 Redistributable, and this fork tracks upstream Basalt v0.10.0 rather than later upstream-only releases.",
+  "hero": {
+    "display": "Basalt",
+    "subtitle": "EXL3  /  FITQ 2.0  /  --ablate",
+    "platform": "NVIDIA Blackwell  /  sm_120 & sm_121",
+    "platform_icon": "platform.nvidia",
+    "badge": "engine.basalt",
+    "alt": "abliter8-ai/basalt: NVIDIA Blackwell inference engine fork with native EXL3 v8, FITQ 2.0, Pixtral vision and per-request runtime abliteration."
+  },
+  "support": [
+    {
+      "system": "NVIDIA DGX Spark (GB10, 128 GB unified memory, Linux Arm64)",
+      "status": "Tested on EXL3 v8, FITQ 2.0, --vision dynamic and --ablate",
+      "source": "https://huggingface.co/abliter8-ai/NemoChonk-Nano-95B-A7B-GSQ-RCO-EXL3-Basalt/blob/a484bd5ff9294c73c357ecb252f6f8ec639d68a1/README.md"
+    },
+    {
+      "system": "NVIDIA GeForce RTX 5070 Ti (16 GB VRAM + host RAM, Linux x64)",
+      "status": "Tested on EXL3 v8, FITQ 2.0 (incl. Gemma 4 31B) and --ablate",
+      "source": "https://huggingface.co/abliter8-ai/NemoChonk-Nano-95B-A7B-GSQ-RCO-EXL3-Basalt/blob/a484bd5ff9294c73c357ecb252f6f8ec639d68a1/README.md"
+    },
+    {
+      "system": "NVIDIA GeForce RTX 5060 Ti (16 GB VRAM + host RAM, Linux x64)",
+      "status": "Tested on EXL3 v8 and FITQ 2.0 (solo and dual-16 GB split)",
+      "source": "https://huggingface.co/abliter8-ai/NemoChonk-Nano-95B-A7B-GSQ-RCO-EXL3-Basalt/blob/a484bd5ff9294c73c357ecb252f6f8ec639d68a1/README.md"
+    },
+    {
+      "system": "Windows 10/11 x64 (sm_120) and Windows on Arm (RTX Spark sm_121)",
+      "status": "Prebuilt CI archives built on GitHub Actions; not locally hardware-tested by abliter8",
+      "source": "https://github.com/abliter8-ai/basalt/blob/7096f58500d13490493fe8cd40d04f87bbdd0dbd/.github/workflows/release.yml"
+    }
+  ],
+  "checks": [
+    {
+      "requires": "Unpack the matching prebuilt archive from [Releases](https://github.com/abliter8-ai/basalt/releases) (or build from source), install [uv](https://docs.astral.sh/uv/getting-started/installation/), and run inside the unpacked folder containing `pyproject.toml` and `uv.lock`.",
+      "command": "uv sync\n./bin/basalt doctor",
+      "expected": "Reports your NVIDIA driver, Blackwell GPU (`sm_120` or `sm_121`), CUDA 13 cuBLAS library and Python environment with zero errors before downloading model weights. On Windows PowerShell, run `.\\bin\\basalt.exe doctor`.",
+      "status": "Verified in source and executed on Linux x64 and Linux Arm64; Windows archive built in CI.",
+      "source": "https://github.com/abliter8-ai/basalt/blob/7096f58500d13490493fe8cd40d04f87bbdd0dbd/docs/install.md"
+    }
+  ],
+  "charts": {
+    "exl3_scaling": {
+      "type": "scaling",
+      "title": "EXL3 v8 throughput under load",
+      "caption": "NemoChonk Nano 95B · 1× RTX 5070 Ti 16 GB + DDR4 RAM · Basalt v8 · 128-token replies",
+      "alt": "On a 16 GB RTX 5070 Ti with RAM offload, the 2.18 bpw EXL3 pack held 89.4 to 92.2 tokens/s total from 1 to 4 concurrent requests and 80.4 at 8. The 3.16 bpw pack ranged from 80.9 at 1 request down to 58.6 at 8.",
+      "method": "Measured on one 16 GB RTX 5070 Ti (14.3 GiB VRAM used at 131K context, remaining experts in DDR4 host RAM) with llama-benchy, 128-token replies, verify-window 4 and --ablate-mode request. The 1-request point used 512-token prompts; 2, 4 and 8 concurrent requests used 2,048-token prompts. Values are total tokens/s from the first token of the first request to the last token of the last request, which includes prompt reading for concurrent requests.",
+      "source": "https://huggingface.co/abliter8-ai/NemoChonk-Nano-95B-A7B-GSQ-RCO-EXL3-Basalt/blob/a484bd5ff9294c73c357ecb252f6f8ec639d68a1/README.md",
+      "source_label": "NemoChonk EXL3-Basalt card",
+      "takeaway": "A single 16 GB card runs a 95B mixture-of-experts model at 80–92 tokens/s total across up to four requests by spilling cold experts to host RAM. Under heavier queueing, host-memory traffic caps aggregate throughput and increases per-request latency.",
+      "labels": [
+        "2.18 bpw (30.4 GiB)",
+        "3.16 bpw (41.3 GiB)"
+      ],
+      "places": 1,
+      "rows": [
+        {
+          "concurrency": 1,
+          "focus": 89.4,
+          "reference": 80.9
+        },
+        {
+          "concurrency": 2,
+          "focus": 89.1,
+          "reference": 65.6
+        },
+        {
+          "concurrency": 4,
+          "focus": 92.2,
+          "reference": 66.8
+        },
+        {
+          "concurrency": 8,
+          "focus": 80.4,
+          "reference": 58.6
+        }
+      ]
+    },
+    "spark_fitq2": {
+      "type": "bars",
+      "title": "Native FITQ 2.0 decode on DGX Spark",
+      "caption": "1× NVIDIA GB10 (128 GB unified memory) · abliter8-ai/basalt 7096f5850 · Single stream",
+      "alt": "With speculative decoding enabled on one DGX Spark, native FITQ 2.0 single-stream generation rose from 8.3–33.9 tokens/s plain to 30.6–70.2 tokens/s across five models, led by Inkling 2 Mini at 70.2 and Gemma 4 12B at 60.8.",
+      "method": "Measured on one NVIDIA GB10 DGX Spark (sm_121) running abliter8-ai/basalt commit 7096f5850 with single-read M=16 FITQ 2.0 IMMA kernels and 128-byte coalesced prefill. Each speculative bar is the mean of prose, code and JSON single-stream runs with each model's bundled drafter (--spec 16 for Inkling 2 Mini, Muse Glimmer 1.5 and Qwen3.8-27B; --spec 8 for Gemma 4 12B and 31B). Plain bars use --spec 0.",
+      "source": "https://github.com/abliter8-ai/basalt/tree/7096f58500d13490493fe8cd40d04f87bbdd0dbd",
+      "source_label": "abliter8-ai/basalt @ 7096f5850",
+      "takeaway": "Bundled draft heads and single-read M=16 FITQ 2.0 kernels lift single-stream generation by 2.1x to 4.9x on unified memory without re-quantising weights to FP8 or NVFP4.",
+      "better": "higher",
+      "row_title": "Model (FITQ 2.0)",
+      "unit": "tok/s",
+      "places": 1,
+      "series": [
+        {
+          "key": "spec",
+          "label": "With drafter"
+        },
+        {
+          "key": "plain",
+          "label": "Plain (--spec 0)"
+        }
+      ],
+      "columns": [
+        {
+          "key": "hint",
+          "label": "Drafter"
+        }
+      ],
+      "rows": [
+        {
+          "label": "Inkling 2 Mini · 3.5 bpw",
+          "hint": "DFlash 2 (--spec 16)",
+          "spec": 70.2,
+          "plain": 33.9
+        },
+        {
+          "label": "Gemma 4 12B · 3.5 bpw",
+          "hint": "Assistant (--spec 8)",
+          "spec": 60.8,
+          "plain": 21.3
+        },
+        {
+          "label": "Muse Glimmer 1.5 30B · 6.0 bpw",
+          "hint": "NVFP4 DFlash 2 (--spec 16)",
+          "spec": 40.6,
+          "plain": 8.3
+        },
+        {
+          "label": "Qwen3.8-27B Heretic · 3.5 bpw",
+          "hint": "DFlash 2 (--spec 16)",
+          "spec": 38,
+          "plain": 10.2
+        },
+        {
+          "label": "Gemma 4 31B Heretic · 3.0 bpw",
+          "hint": "Assistant (--spec 8)",
+          "spec": 30.6,
+          "plain": 8.8
+        }
+      ]
+    }
+  },
+  "revision_url": "https://github.com/abliter8-ai/basalt/tree/7096f58500d13490493fe8cd40d04f87bbdd0dbd",
+  "assets_used": [
+    {
+      "id": "brand.wordmark",
+      "label": "abliter8 wordmark",
+      "url": "https://artifacts.abliter8.ai/assets/brand/logo-mark-red.png",
+      "sha256": "dd7c0ec2e9eec30e8b734c358a84d4604dcb39a8a75f5458803ba7743d1265da"
+    },
+    {
+      "id": "brand.bitcount",
+      "label": "Bitcount Grid Single",
+      "url": "https://artifacts.abliter8.ai/assets/fonts/BitcountGridSingle.ttf",
+      "sha256": "34b019141e782d148ae1b71efc6966a27c5af9ad2a5d27f1e3e3de45cfc1b25a"
+    },
+    {
+      "id": "brand.github-sharing-card",
+      "label": "GitHub social template",
+      "url": "https://artifacts.abliter8.ai/a8-github/github-sharing-card.png",
+      "sha256": "723363f90af33cdf1d07322d082a66f4e2595d1f26edc75b935e9084bc351ea3"
+    },
+    {
+      "id": "platform.nvidia",
+      "label": "NVIDIA",
+      "url": "https://get.abliter8.ai/doc-assets/other_icons/abliter8-nvidia.png",
+      "sha256": "7c1b7bfd4aea221e55ca7711d459d4bc2f7574dd16439a5fbe074c0393581d80"
+    },
+    {
+      "id": "engine.basalt",
+      "label": "Basalt",
+      "url": "https://artifacts.abliter8.ai/a8-github/basalt.png",
+      "sha256": "5b999dc2d7e721db84dcaebc0fce2f7762865f9f3592f45b1e4a9c6493af793b"
+    }
+  ]
+}
