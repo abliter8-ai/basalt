@@ -108,7 +108,8 @@ void Session::mx8(Work& w, const Mx8& m, const float* x, int rows, float* y) {
     }
     if (m.is_exl3()) {
         if (!x) throw std::runtime_error("mistral5 exl3_dense: null activation");
-        bk::exl3_dense_gemv((int) m.K, m.exl3_n, m.exl3, x, y, (int) m.rows, rows, w.exl3_dense_scr, stream_);
+        bk::exl3_dense_gemv((int) m.K, m.exl3_n, m.exl3, x, y, (int) m.rows, rows, w.exl3_dense_scr,
+                            stream_, m_.flags().diag_exl3_narrow);
         return;
     }
     if (x) bk::native_quantize_q8_1(x, w.xq, (int) m.K, rows, stream_);

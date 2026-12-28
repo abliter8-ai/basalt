@@ -514,6 +514,11 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
                 return fail(err);
         }
     }
+    if (req.diag_exl3_narrow) {
+        if (!has_exl3_dense_) return fail("--diag-exl3-narrow requires native EXL3 dense weights");
+        basalt::log::info("basalt mistral5", "EXL3 dense GEMV: at most 4 rows per launch (--diag-exl3-narrow)");
+    }
+
     // the MTP block: drafts with --spec 2 or more
     if (g.mtp_layers > 0 && req.spec >= 2) {
         MtpWeights& m = mtp_w_;

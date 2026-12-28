@@ -415,6 +415,8 @@ diag-drafter-gpu.flag = {value = "N", type = "int", default = -1, models = ["dee
 diag-drafter-gpu.doc = {binary = "CLI, serve", text = "DeepSeek: the card the drafter runs on."}
 diag-dump.flag = {value = "FILE", type = "string"}
 diag-dump.doc = {binary = "CLI", text = "DeepSeek and Inkling 2 Mini: write the drafter's block dumps into DIR (Inkling 2 Mini: `dspark.bin`, the screened picks against the exact head's)."}
+diag-exl3-narrow.flag = {models = ["mistral5"]}
+diag-exl3-narrow.doc = {binary = "CLI, serve", default = "off", text = "Mistral 5 only. Split EXL3 dense GEMV into launches of at most four rows to diagnose width-dependent output. Keeps the speculation window and prompt GEMM unchanged. Extra launches can slow decoding."}
 diag-fixed-experts.flag = {models = ["qwen4exp"]}
 diag-fixed-experts.doc = {binary = "CLI, serve", text = "Flash-Next: a prompt's experts all run on the GPU and a window's verifiers see none in VRAM, so the CPU pool computes every window row; two placements of the same experts (a split and its `--diag-gpu-same` reference) then compute the same rows."}
 diag-gpu-check.doc = {binary = "CLI", text = "With `--tokens-file`, `--max-new N` and two or more cards: the prompt and N greedy steps, each step's logits recorded (`--diag-gpu-trace FILE`) or compared with a reference run's (`--diag-gpu-ref FILE`, which feeds the reference's picks so every step sees the same context): bitwise steps, greedy identity, KLD (mean and worst step), top-1 ([several GPUs](../architecture/multi-gpu.md))."}

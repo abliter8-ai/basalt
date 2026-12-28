@@ -369,7 +369,7 @@ size_t exl3_dense_scratch_bytes(int64_t n_in, int64_t n_out_total, int max_ncols
 }
 
 void exl3_dense_gemv(int n_in, int n_slices, const Exl3DenseSlice* slices, const float* x, float* y, int ld_out,
-                     int ncols, void* scratch, void* stream) {
+                     int ncols, void* scratch, void* stream, bool narrow_only) {
     if (ncols <= 0 || n_slices <= 0) return;
     if (n_slices > kMaxDenseSlices || n_in <= 0 || n_in % kHad != 0 || !slices || !x || !y || !scratch) {
         basalt::log::error("basalt", "exl3_dense_gemv: invalid args (n_in=%d n_slices=%d ncols=%d)", n_in, n_slices,
@@ -403,8 +403,9 @@ void exl3_dense_gemv(int n_in, int n_slices, const Exl3DenseSlice* slices, const
 
     const cudaStream_t s = (cudaStream_t) stream;
     const int nb = n_in / kHad;
-    for (int c0 = 0; c0 < ncols; c0 += kMaxChunkCols) {
-        const int nc = std::min(kMaxChunkCols, ncols - c0);
+    const int chunk_cols = narrow_only ? 4 : kMaxChunkCols;
+    for (int c0 = 0; c0 < ncols; c0 += chunk_cols) {
+        const int nc = std::min(chunk_cols, ncols - c0);
         uint8_t* sp = (uint8_t*) scratch;
         for (int si = 0; si < n_slices; ++si) {
             p.act[si].hi = (__half*) sp;

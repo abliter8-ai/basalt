@@ -90,7 +90,7 @@ HostSlice make_slice(int k2, int n_in, int n_out, std::mt19937& rng, cudaStream_
     for (int i = 0; i < n_in + n_out; ++i) vec[i] = __half_as_ushort(__float2half(sd(rng)));
 
     cudaMalloc(&hs.d_blob, tb);
-    cudaMemcpy(hs.d_blob, hb.data(), tb, cudaMemcpyHostToDevice);
+    cudaMemcpyAsync(hs.d_blob, hb.data(), tb, cudaMemcpyHostToDevice, s);
     hs.d_trellis = hs.d_blob;
     hs.d_suh = hs.d_blob + mb;
     hs.d_svh = hs.d_blob + mb + (size_t) n_in * 2;
@@ -107,6 +107,27 @@ HostSlice make_slice(int k2, int n_in, int n_out, std::mt19937& rng, cudaStream_
     return hs;
 }
 
+// Poison the output before reusing the buffers so a missing tail cannot pass by leaving the previous result in place.
+int check_narrow(int n_in, int ns, const K::Exl3DenseSlice* slices, const float* dx, float* dy, int ld_out,
+                 int ncols, void* scr, cudaStream_t s, const std::vector<float>& normal) {
+    if (ncols <= 4) return 0;
+    std::vector<float> narrow(normal.size());
+    CHECK(cudaMemsetAsync(dy, 0xff, narrow.size() * sizeof(float), s));
+    K::exl3_dense_gemv(n_in, ns, slices, dx, dy, ld_out, ncols, scr, s, true);
+    CHECK(cudaMemcpyAsync(narrow.data(), dy, narrow.size() * sizeof(float), cudaMemcpyDeviceToHost, s));
+    CHECK(cudaStreamSynchronize(s));
+    int rows = 0;
+    for (int i = 0; i < ns; ++i) rows += slices[i].n_out;
+    for (int c = 0; c < ncols; ++c) {
+        const size_t off = (size_t) c * ld_out;
+        if (std::memcmp(narrow.data() + off, normal.data() + off, rows * sizeof(float)) != 0) {
+            std::fprintf(stderr, "narrow mismatch: n_in=%d slices=%d ncols=%d col=%d\n", n_in, ns, ncols, c);
+            return 1;
+        }
+    }
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -121,7 +142,7 @@ int main() {
         const int n_in = (k2 == 6) ? 768 : 3072, n_out = 512;
         HostSlice hs = make_slice(k2, n_in, n_out, rng, s);
         K::Exl3DenseSlice sl{hs.d_trellis, hs.d_suh, hs.d_svh, hs.type, n_out};
-        for (int ncols : {1, 4, 6, 9}) {
+        for (int ncols : {1, 4, 5, 6, 8, 9}) {
             const int ld_out = n_out + 64;
             std::vector<float> hx((size_t) ncols * n_in);
             std::normal_distribution<float> nd(0.f, 0.5f);
@@ -129,9 +150,9 @@ int main() {
             float *dx = nullptr, *dy = nullptr;
             void* scr = nullptr;
             CHECK(cudaMalloc(&dx, hx.size() * 4));
-            CHECK(cudaMemcpy(dx, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice));
+            CHECK(cudaMemcpyAsync(dx, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice, s));
             CHECK(cudaMalloc(&dy, (size_t) ncols * ld_out * 4));
-            CHECK(cudaMemset(dy, 0, (size_t) ncols * ld_out * 4));
+            CHECK(cudaMemsetAsync(dy, 0, (size_t) ncols * ld_out * 4, s));
             CHECK(cudaMalloc(&scr, K::exl3_dense_scratch_bytes(n_in, n_out, std::min(ncols, 8), 1)));
             K::exl3_dense_gemv(n_in, 1, &sl, dx, dy, ld_out, ncols, scr, s);
             CHECK(cudaStreamSynchronize(s));
@@ -153,6 +174,7 @@ int main() {
             const double rel = std::sqrt(d2 / (r2 + 1e-18));
             std::printf("single k2=%2d n_in=%4d ncols=%d: cos=%.7f rel=%.2e\n", k2, n_in, ncols, cosv, rel);
             if (!(cosv > 0.99999 && rel < 2e-3)) return 1;
+            if (check_narrow(n_in, 1, &sl, dx, dy, ld_out, ncols, scr, s, got)) return 1;
             cudaFree(dx);
             cudaFree(dy);
             cudaFree(scr);
@@ -173,14 +195,14 @@ int main() {
             sl.push_back({hs.back().d_trellis, hs.back().d_suh, hs.back().d_svh, hs.back().type, outs[i]});
             n_out_tot += outs[i];
         }
-        for (int ncols : {1, 6}) {
+        for (int ncols : {1, 6, 16}) {
             std::vector<float> hx((size_t) ncols * n_in);
             std::normal_distribution<float> nd(0.f, 0.5f);
             for (float& v : hx) v = nd(rng);
             float *dx = nullptr, *dy = nullptr;
             void* scr = nullptr;
             CHECK(cudaMalloc(&dx, hx.size() * 4));
-            CHECK(cudaMemcpy(dx, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice));
+            CHECK(cudaMemcpyAsync(dx, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice, s));
             CHECK(cudaMalloc(&dy, (size_t) ncols * n_out_tot * 4));
             CHECK(cudaMalloc(&scr, K::exl3_dense_scratch_bytes(n_in, n_out_tot, 8, 4)));
             K::exl3_dense_gemv(n_in, 4, sl.data(), dx, dy, n_out_tot, ncols, scr, s);
@@ -208,6 +230,7 @@ int main() {
             const double rel = std::sqrt(d2 / (r2 + 1e-18));
             std::printf("multi4 ncols=%d: cos=%.7f rel=%.2e\n", ncols, cosv, rel);
             if (!(cosv > 0.99999 && rel < 2e-3)) return 1;
+            if (check_narrow(n_in, 4, sl.data(), dx, dy, n_out_tot, ncols, scr, s, got)) return 1;
             cudaFree(dx);
             cudaFree(dy);
             cudaFree(scr);
@@ -231,7 +254,7 @@ int main() {
         uint8_t *d_mx_c = nullptr, *d_mx_d = nullptr;
         uint16_t* d_tmp = nullptr;
         CHECK(cudaMalloc(&d_ids, rids.size() * 4));
-        CHECK(cudaMemcpy(d_ids, rids.data(), rids.size() * 4, cudaMemcpyHostToDevice));
+        CHECK(cudaMemcpyAsync(d_ids, rids.data(), rids.size() * 4, cudaMemcpyHostToDevice, s));
         CHECK(cudaMalloc(&d_mx_c, rids.size() * mb));
         CHECK(cudaMalloc(&d_mx_d, rids.size() * mb));
         CHECK(cudaMalloc(&d_tmp, (size_t) 256 * n_in * 2));

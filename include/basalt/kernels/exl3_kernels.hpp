@@ -143,7 +143,7 @@ size_t exl3_dense_scratch_bytes(int64_t n_in, int64_t n_out_total, int max_ncols
 
 /// Dense EXL3 decode GEMV over 1..4 slices sharing `x [ncols, n_in]` into `y [ncols, ld_out]` (row-major).
 void exl3_dense_gemv(int n_in, int n_slices, const Exl3DenseSlice* slices, const float* x, float* y, int ld_out,
-                     int ncols, void* scratch, void* stream);
+                     int ncols, void* scratch, void* stream, bool narrow_only = false);
 
 /// Dequantize `row_ids[0..n_rows)` of an EXL3 mul1 matrix into MXFP8 rows (type 46, 132 B per 128 cols).
 /// When `tmp_f16 != nullptr`, processes `chunk_rows` rows at a time (fast for bulk startup gather);

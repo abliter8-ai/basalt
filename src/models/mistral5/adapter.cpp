@@ -77,6 +77,7 @@ public:
     model::KvFormats kv_formats() const override { return {{"fp8"}, {"int8"}}; }
     // --draft-vocab: the MTP head's tokens
     bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions& o, int&) const override {
+        if (row.id == model::Flag::diag_exl3_narrow) { o.diag_exl3_narrow = true; return true; }
         if (row.id == model::Flag::ablate) { o.ablate = value.text; return true; }
         if (row.id == model::Flag::ablate_mode) { o.ablate_mode = value.text; return true; }
         if (row.id != model::Flag::draft_vocab) return false;
