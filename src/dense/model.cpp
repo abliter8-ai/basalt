@@ -13,6 +13,7 @@
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/moe_ffn.hpp"
+#include "basalt/dense/fitq2_moe.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
@@ -212,7 +213,7 @@ int64_t resident_cells(int64_t max_context, int64_t kv_resident) {
 uint64_t shared_bytes(const Geometry& g, int64_t max_context, int sessions, int kv, int64_t kv_resident) {
     const uint64_t stage = g.attn_layers() > 0 ? (uint64_t) (max_context - resident_cells(max_context, kv_resident)) * cell_bytes(g, kv) : 0;
     const uint64_t kv8 = g.attn_layers() > 0 && kv == 2 ? (uint64_t) max_context * cell_bytes(g, 1) : 0;
-    return window_bytes(g, BlockDrafter{}, max_context, window_rows(sessions)) + chunk_bytes(g, kMinChunk) + stage + kv8 + (512ull << 20);
+    return window_bytes(g, BlockDrafter{}, max_context, window_rows(sessions)) + chunk_bytes(g, kMinChunk) + stage + kv8 + (g.moe_fitq2 ? (64ull << 20) : (512ull << 20));
 }
 
 uint64_t session_host_bytes(const Geometry& g, int64_t max_context, int kv, int64_t kv_resident) {
@@ -351,7 +352,7 @@ bool Model::ready_products(std::string& err) {
         if (kernels::cpu::fitq2_supported(l->type)) {
             int dev = 0;
             cudaGetDevice(&dev);
-            kernels::fitq2_dense::ensure_scratch(dev, kChunk, (int) l->cols, (int) l->rows, 8);
+            kernels::fitq2_dense::ensure_scratch(dev, g.moe_fitq2 ? 512 : kChunk, (int) l->cols, (int) l->rows, g.moe_fitq2 ? 2 : 8);
             continue;
         }
         if (l->type == kTypeF8 || l->type == kTypeNvfp4Planes) continue;   // the window gemm's, not MMQ's
@@ -373,7 +374,7 @@ bool Model::ensure_chunk(std::string& err) {
     int rows = kChunk;
     for (;;) {
         const bool fits = pre_arena.reserve(chunk_bytes(gg, (size_t) rows));
-        const bool fixed = split || prompt_split || rows <= kMinChunk;
+        const bool fixed = split || prompt_split || rows <= (gg.moe_fitq2 ? 128 : kMinChunk);
         size_t free_b = 0, total_b = 0;
         if (fits && (fixed || (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess && free_b >= kChunkHeadroom))) break;
         if (fixed) {
@@ -451,10 +452,11 @@ namespace {
 size_t moe_scratch_bytes(const Geometry& g, size_t R, bool grouped) {
     const size_t E = (size_t) g.moe_experts, K = (size_t) g.moe_used, H = (size_t) g.n_embd;
     const size_t F = (size_t) g.moe_ff, P = R * K;
-    const size_t floats = R * (E + 1) + P + P * H + (grouped ? P * 2 * F : 0);
-    const size_t a4x = grouped ? prefill::fp4::token_bytes((int64_t) R, 2 * (int64_t) H) : 0;
-    const size_t a4h = grouped ? prefill::fp4::a4_bytes((int64_t) P, 2 * (int64_t) F, (int) E) : 0;
-    const size_t gsx = grouped ? R : 0, gsh = grouped ? prefill::fp4::scale_count((int64_t) P, (int) E) : 0;
+    const bool fp4_g = grouped && !g.moe_fitq2;
+    const size_t floats = R * (E + 1) + P + P * H + (fp4_g ? P * 2 * F : 0);
+    const size_t a4x = fp4_g ? prefill::fp4::token_bytes((int64_t) R, 2 * (int64_t) H) : 0;
+    const size_t a4h = fp4_g ? prefill::fp4::a4_bytes((int64_t) P, 2 * (int64_t) F, (int) E) : 0;
+    const size_t gsx = fp4_g ? R : 0, gsh = fp4_g ? prefill::fp4::scale_count((int64_t) P, (int) E) : 0;
     const size_t tile = R * H * 2 + P * F * 2 + P * 8 + (P + 3) * 4;
     return floats * 4 + 4 * P * 4 + 3 * (E + 1) * 4 + a4x + a4h + (gsx + gsh) * 4 + tile + 22 * 256;
 }
@@ -464,15 +466,16 @@ bool moe_scratch(const Model& m, Arena& arena, MoeScratch& ms, size_t R, bool gr
     const Geometry& g = m.g;
     const size_t E = (size_t) g.moe_experts, K = (size_t) g.moe_used, H = (size_t) g.n_embd;
     const size_t F = (size_t) g.moe_ff, P = R * K;
-    const size_t a4x = grouped ? prefill::fp4::token_bytes((int64_t) R, 2 * (int64_t) H) : 0;
-    const size_t a4h = grouped ? prefill::fp4::a4_bytes((int64_t) P, 2 * (int64_t) F, (int) E) : 0;
-    const size_t gsx = grouped ? R : 0, gsh = grouped ? prefill::fp4::scale_count((int64_t) P, (int) E) : 0;
+    const bool fp4_g = grouped && !g.moe_fitq2;
+    const size_t a4x = fp4_g ? prefill::fp4::token_bytes((int64_t) R, 2 * (int64_t) H) : 0;
+    const size_t a4h = fp4_g ? prefill::fp4::a4_bytes((int64_t) P, 2 * (int64_t) F, (int) E) : 0;
+    const size_t gsx = fp4_g ? R : 0, gsh = fp4_g ? prefill::fp4::scale_count((int64_t) P, (int) E) : 0;
     if (!arena.reserve(moe_scratch_bytes(g, R, grouped))) return false;
     ms.logits = arena.take<float>(R * (E + 1));
     ms.idx = arena.take<int32_t>(R * K);
     ms.wgt = arena.take<float>(R * K);
     ms.y = arena.take<float>(P * H);
-    if (grouped) {
+    if (fp4_g) {
         ms.gu = arena.take<float>(P * 2 * F);
         ms.a4x = arena.take_bytes(a4x);
         ms.a4h = arena.take_bytes(a4h);
@@ -501,7 +504,7 @@ uint64_t position_bytes(const Geometry& g, const Options& o) {
     return (uint64_t) n_attn * cell_bytes(g, o.kv_format()) + (o.drafter == Drafter::Mtp ? cell_bytes(g, 0) : 0);
 }
 
-uint64_t pool_spare_bytes(const Options& o) { return o.vision ? (3ull << 29) : (1ull << 30); }
+uint64_t pool_spare_bytes(const Options& o) { return o.arch == "qwen35moe" ? (16ull << 20) : (o.vision ? (3ull << 29) : (1ull << 30)); }
 
 uint64_t start_scratch_bytes(const Geometry& g, const Options& o, const BlockDrafter& bd) {
     const int rows = window_rows(o.sessions);
@@ -673,7 +676,11 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
                           (double) m->encoder->weights_bytes() / 1073741824.0,
                           m->encoder->weights_pinned() ? "page-locked" : "pageable");
     }
-    if (g.moe_experts > 0 && (!moe_scratch(*m, m->moe_arena, m->moe, kMoeTile, true) ||
+    if (g.moe_experts > 0 && g.moe_fitq2) {
+        fitq2_moe::ensure_scratch((int64_t) std::max<size_t>(64, (size_t) m->rows) * (int64_t) g.moe_used,
+                                  g.n_embd, g.moe_ff, g.moe_experts);
+    }
+    if (g.moe_experts > 0 && (!moe_scratch(*m, m->moe_arena, m->moe, g.moe_fitq2 ? 64 : kMoeTile, true) ||
                               !moe_scratch(*m, m->wmoe_arena, m->wmoe, (size_t) m->rows, false))) {
         err = o.arch + ": out of device memory for the routed experts' scratch";
         return nullptr;

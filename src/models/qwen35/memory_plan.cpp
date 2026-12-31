@@ -109,9 +109,14 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     uint64_t copies = 0;   // the forms make_model adds once the start's checks below have passed
     if (moe) {
         // every routed expert on the card, in one allocation (plan_experts), and each layer's table of their addresses
-        const uint64_t layer = (uint64_t) kernels::moe::blob_bytes(g.n_embd, g.moe_ff) * (uint64_t) g.moe_experts;
         const uint64_t layers = (uint64_t) g.n_layers + (mtp ? 1 : 0);
-        c.weights += core::cuda_malloc_bytes(layer * layers);
+        if (g.moe_fitq2) {
+            const uint64_t fb = key_u(gg, "fitq2_experts_bytes");
+            c.weights += core::cuda_malloc_bytes(fb);
+        } else {
+            const uint64_t layer = (uint64_t) kernels::moe::blob_bytes(g.n_embd, g.moe_ff) * (uint64_t) g.moe_experts;
+            c.weights += core::cuda_malloc_bytes(layer * layers);
+        }
         copies += layers * core::cuda_malloc_bytes((uint64_t) g.moe_experts * 8);
         // the decode windows' Q8_0 planes copies of the layers' projections (decode_planes)
         for (const TensorInfo& t : gg.tensors()) {

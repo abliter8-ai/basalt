@@ -68,6 +68,7 @@ struct Layer {
     const uint16_t* router = nullptr;
     const uint8_t* experts = nullptr;
     const unsigned long long* expert_blobs = nullptr;   ///< device [moe_experts]: each expert's blob address (moe_plan's)
+    std::vector<uint64_t> expert_offsets;               ///< host [moe_experts]: byte offsets inside experts for FITQ2 mixed-bit blobs
 };
 
 /// The drafter layer a pack may carry (multi-token prediction): fc(concat(norm_e(embed(next)), norm_h(hidden))),
@@ -103,6 +104,7 @@ struct BlockDrafter {
 struct Geometry {
     int n_layers = 0, n_embd = 0, n_ff = 0, n_vocab = 0;
     int moe_experts = 0, moe_used = 0, moe_ff = 0;   ///< routed experts a layer holds, those a token uses, their width (0: dense FFN)
+    bool moe_fitq2 = false;                          ///< routed experts are FITQ 2.0 per-expert mixed-bit blobs
     int n_head = 0, n_kv = 0, head_dim = 0;
     kernels::RopeSpec rope;
     int gdn_state = 0, gdn_k_heads = 0, gdn_v_heads = 0, gdn_conv = 0;

@@ -88,6 +88,7 @@ inline dense::Geometry geometry(const GgufFile& g, std::string& err) {
         o.moe_used = (int) key_u(g, "expert_used_count");
         o.moe_ff = (int) key_u(g, "expert_feed_forward_length");
         o.n_ff = (int) key_u(g, "expert_shared_feed_forward_length");
+        o.moe_fitq2 = key_u(g, "fitq2_experts") != 0;
     } else {
         o.n_ff = (int) key_u(g, "feed_forward_length");
     }

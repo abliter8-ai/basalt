@@ -399,7 +399,7 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
                           "RAM per slot", (long long) dense::resident_cells(o.max_context, o.kv_resident), (long long) o.max_context,
                           (double) host_b / 1073741824.0);
     const uint64_t reserve = (uint64_t) vram_reserve(req).mib << 20;
-    if (const auto why = session_refusal(o.sessions, o.max_context, need_b, reserve, free_b); !why.empty()) {
+    if (!g.moe_fitq2) if (const auto why = session_refusal(o.sessions, o.max_context, need_b, reserve, free_b); !why.empty()) {
         err = basalt::core::refuse_settings(why);
         return false;
     }
@@ -591,7 +591,13 @@ bool Loaded::moe_ffn(const GgufFile& gg, const dense::Geometry& g, const std::st
         !linear(gg, p + "ffn_down_shexp", H, g.n_ff, L.down, err))
         return false;
     L.router = bf16_concat(gg, p + "ffn_gate_inp.weight", (int64_t) g.moe_experts * H, p + "ffn_gate_inp_shexp.weight", H, err);
-    L.experts = experts_dev_ + (uint64_t) il * layer_bytes_;
+    if (g.moe_fitq2) {
+        L.experts = experts_dev_;
+        L.expert_offsets.assign(expert_offsets_.begin() + (size_t) il * g.moe_experts,
+                                expert_offsets_.begin() + (size_t) (il + 1) * g.moe_experts);
+    } else {
+        L.experts = experts_dev_ + (uint64_t) il * layer_bytes_;
+    }
     return L.router != nullptr;
 }
 
@@ -602,13 +608,29 @@ bool Loaded::plan_experts(const std::string& path, const dense::Geometry& g, boo
     core::ModelSources srcs;
     if (!file.open(path, err)) return false;
     core::model_sources(file, srcs);
-    layer_bytes_ = (uint64_t) kernels::moe::blob_bytes(g.n_embd, g.moe_ff) * (uint64_t) g.moe_experts;
-    const uint64_t main_bytes = layer_bytes_ * (uint64_t) g.n_layers, mtp_bytes = mtp ? layer_bytes_ : 0;
-    if (srcs.experts.bytes != main_bytes || (mtp && srcs.mtp_experts.bytes != layer_bytes_)) {
-        err = "qwen35moe: the pack's experts are " + std::to_string((unsigned long long) srcs.experts.bytes) + " bytes (" +
-              std::to_string((unsigned long long) srcs.mtp_experts.bytes) + " for the drafter's), the model needs " +
-              std::to_string((unsigned long long) main_bytes) + " (" + std::to_string((unsigned long long) layer_bytes_) + ")";
-        return false;
+    uint64_t main_bytes = 0, mtp_bytes = 0;
+    if (g.moe_fitq2) {
+        std::vector<uint8_t> off_raw;
+        if (!file.read("experts.offsets", off_raw, err)) return false;
+        const size_t want_n = (size_t) g.n_layers * (size_t) g.moe_experts;
+        if (off_raw.size() != want_n * sizeof(uint64_t)) {
+            err = "qwen35moe: experts.offsets size mismatch";
+            return false;
+        }
+        expert_offsets_.resize(want_n);
+        std::memcpy(expert_offsets_.data(), off_raw.data(), off_raw.size());
+        main_bytes = srcs.experts.bytes;
+        mtp_bytes = 0;
+    } else {
+        layer_bytes_ = (uint64_t) kernels::moe::blob_bytes(g.n_embd, g.moe_ff) * (uint64_t) g.moe_experts;
+        main_bytes = layer_bytes_ * (uint64_t) g.n_layers;
+        mtp_bytes = mtp ? layer_bytes_ : 0;
+        if (srcs.experts.bytes != main_bytes || (mtp && srcs.mtp_experts.bytes != layer_bytes_)) {
+            err = "qwen35moe: the pack's experts are " + std::to_string((unsigned long long) srcs.experts.bytes) + " bytes (" +
+                  std::to_string((unsigned long long) srcs.mtp_experts.bytes) + " for the drafter's), the model needs " +
+                  std::to_string((unsigned long long) main_bytes) + " (" + std::to_string((unsigned long long) layer_bytes_) + ")";
+            return false;
+        }
     }
     if (cudaMalloc((void**) &experts_dev_, main_bytes + mtp_bytes) != cudaSuccess) {
         (void) cudaGetLastError();

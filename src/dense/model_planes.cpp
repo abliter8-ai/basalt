@@ -164,7 +164,11 @@ bool decode_planes(Model& m, std::string& err) {
         auto table = [&](Layer& L) {
             if (!L.experts) return true;
             std::vector<unsigned long long> t(E);
-            for (size_t e = 0; e < E; ++e) t[e] = (unsigned long long) (uintptr_t) (L.experts + e * blob);
+            if (m.g.moe_fitq2 && L.expert_offsets.size() == E) {
+                for (size_t e = 0; e < E; ++e) t[e] = (unsigned long long) (uintptr_t) (L.experts + L.expert_offsets[e]);
+            } else {
+                for (size_t e = 0; e < E; ++e) t[e] = (unsigned long long) (uintptr_t) (L.experts + e * blob);
+            }
             void* p = nullptr;
             if (cudaMalloc(&p, E * 8) != cudaSuccess || cudaMemcpy(p, t.data(), E * 8, cudaMemcpyHostToDevice) != cudaSuccess) {
                 if (p) cudaFree(p);

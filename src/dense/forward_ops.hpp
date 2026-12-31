@@ -10,6 +10,7 @@
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/moe_ffn.hpp"
+#include "basalt/dense/fitq2_moe.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
@@ -369,13 +370,27 @@ static inline void moe_apply(Model& m, const Layer& L, uint16_t* resid, const fl
     MoeScratch& ms = chunk ? m.moe : m.wmoe;
     const int H = g.n_embd, E = g.moe_experts, K = g.moe_used, F = g.moe_ff, ld = E + 1;
     const kernels::moe::Experts ex{L.experts, kernels::moe::blob_bytes(H, F), E, H, F};
-    for (int t0 = 0; t0 < T; t0 += kMoeTile) {
-        const int n = std::min(kMoeTile, T - t0);
+    const int moe_tile = g.moe_fitq2 ? 64 : kMoeTile;
+    for (int t0 = 0; t0 < T; t0 += moe_tile) {
+        const int n = std::min(moe_tile, T - t0);
         const float* x = xn + (size_t) t0 * H;
         if (chunk) kernels::bf16_rows_dot(x, L.router, ms.logits, n, ld, H, s);   // a chunk: the tensor-core projection
         else kernels::moe::router(x, L.router, n, H, ld, ms.logits, ld, s);
         kernels::moe::top_k(ms.logits, ld, n, E, K, ms.idx, ms.wgt, s);
-        if (chunk) {   // a chunk: the pairs by expert through two FP4 block-scaled products
+        if (g.moe_fitq2) {
+            if (chunk) {
+                const int pairs = n * K;
+                kernels::moe::group(ms.idx, n, K, E, ms.bounds, ms.tok, ms.dst, ms.exp, s);
+                fitq2_moe::prompt_grouped(H, F, L.expert_blobs, E, ms.bounds, ms.tok, ms.dst, pairs, x, ms.y, s);
+                if (shared_ready) cudaStreamWaitEvent(s, shared_ready, 0);
+                kernels::moe::combine(resid + (size_t) t0 * H, ms.y, ms.wgt, ms.logits + E, ld, shared + (size_t) t0 * H, n, K, H, s);
+            } else {
+                kernels::moe_plan(ms.idx, n, K, E, L.expert_blobs, ms.ptr, ms.start, ms.n_groups, ms.dst, ms.tok, s);
+                fitq2_moe::decode_grouped(H, F, ms.ptr, ms.start, ms.n_groups, ms.dst, ms.tok, std::min(E, n * K), n * K, x, ms.y, s);
+                if (shared_ready) cudaStreamWaitEvent(s, shared_ready, 0);
+                kernels::moe::combine(resid + (size_t) t0 * H, ms.y, ms.wgt, ms.logits + E, ld, shared + (size_t) t0 * H, n, K, H, s);
+            }
+        } else if (chunk) {   // a chunk: the pairs by expert through two FP4 block-scaled products
             namespace fp4 = prefill::fp4;
             const int pairs = n * K;
             kernels::moe::group(ms.idx, n, K, E, ms.bounds, ms.tok, ms.dst, ms.exp, s);
